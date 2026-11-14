@@ -296,10 +296,49 @@ class TLSContactWatcher:
 
         return latest_page, False
 
+    async def solve_recaptcha_with_retry(self, page, max_retries: int = 3) -> bool:
+        """
+        Tente de résoudre le reCAPTCHA avec reCognizer, avec rafraîchissement de page entre chaque retry.
+        
+        Args:
+            page: La page Playwright actuelle.
+            max_retries: Nombre maximum de tentatives (défaut: 3).
+        
+        Returns:
+            True si le reCAPTCHA a été résolu avec succès, False si toutes les tentatives ont échoué.
+        """
+        from core.recaptcha import solve_recaptcha
+        
+        for attempt in range(1, max_retries + 1):
+            print(f"🧩 [Tentative {attempt}/{max_retries}] Résolution du reCAPTCHA avec reCognizer...")
+            try:
+                await solve_recaptcha(page)
+                print(f"✅ reCAPTCHA résolu avec succès (tentative {attempt}) !")
+                return True
+            except Exception as exc:
+                print(f"❌ reCognizer a échoué (tentative {attempt}): {type(exc).__name__}: {exc}")
+                if attempt < max_retries:
+                    print(f"🔄 Rafraîchissement de la page pour obtenir un nouveau reCAPTCHA...")
+                    try:
+                        await page.reload(wait_until="domcontentloaded", timeout=30000)
+                        await page.wait_for_timeout(3000)
+                        # Vérifier que le reCAPTCHA est bien présent après le reload
+                        recaptcha = page.locator("iframe[title*='reCAPTCHA'], iframe[src*='recaptcha']").first
+                        if await recaptcha.count() == 0:
+                            print("⚠️  reCAPTCHA non trouvé après rafraîchissement, on arrête les retries.")
+                            return False
+                    except Exception as reload_exc:
+                        print(f"⚠️  Échec du rafraîchissement de page: {reload_exc}")
+                        # Continuer quand même avec la page actuelle
+        
+        print(f"❌ reCognizer n'a pas pu résoudre le reCAPTCHA après {max_retries} tentatives.")
+        return False
+
     async def authenticate_tls_page(self, context, page):
         """Reconnecte une fois, puis exige une redirection effective vers le compte.
         
         Gère à la fois le formulaire Keycloak (i2-auth) et le formulaire TLScontact direct (visas-fr).
+        Utilise solve_recaptcha_with_retry pour les retries avec rafraîchissement de page.
         """
         parsed = urlparse(page.url)
         # Accepter à la fois Keycloak (i2-auth) et le formulaire TLScontact direct (visas-fr)
@@ -337,19 +376,16 @@ class TLSContactWatcher:
         if await password.input_value() == "":
             await password.fill(TLS_PASSWORD)
         
-        # Résoudre le reCAPTCHA s'il est présent et non coché
+        # Résoudre le reCAPTCHA avec retry si présent
         recaptcha = page.locator("iframe[title*='reCAPTCHA'], iframe[src*='recaptcha']").first
         if await recaptcha.count():
-            print("🧩 Résolution du reCAPTCHA avec reCognizer...")
-            try:
-                from core.recaptcha import solve_recaptcha
-                await solve_recaptcha(page)
-            except Exception as exc:
+            solved = await self.solve_recaptcha_with_retry(page, max_retries=3)
+            if not solved:
                 raise TLSWatcherError(
-                    "TLS_HUMAN_CHALLENGE_REQUIRED",
-                    f"reCognizer n'a pas validé le CAPTCHA ({type(exc).__name__}) ; utilisez `python main.py login-tls`.",
+                    "TLS_RECAPTCHA_RETRY_EXHAUSTED",
+                    f"reCognizer n'a pas pu résoudre le reCAPTCHA après 3 tentatives. Le prochain cycle de monitoring réessayera.",
                     page.url,
-                ) from exc
+                )
 
         # Trouver le bouton de soumission (Keycloak OU TLScontact)
         submit = page.locator(
@@ -427,17 +463,16 @@ class TLSContactWatcher:
                 page.url if page else "",
             )
 
-        # 0. Si on est déjà sur une page avec reCAPTCHA, le résoudre d'abord
+        # 0. Si on est déjà sur une page avec reCAPTCHA, le résoudre d'abord (avec retry)
         recaptcha_on_page = page.locator("iframe[title*='reCAPTCHA'], iframe[src*='recaptcha']").first
         if await recaptcha_on_page.count() > 0:
-            print("🧩 reCAPTCHA détecté sur la page actuelle → Résolution immédiate avec reCognizer...")
-            try:
-                from core.recaptcha import solve_recaptcha
-                await solve_recaptcha(page)
+            print("🧩 reCAPTCHA détecté sur la page actuelle → Résolution avec retry...")
+            solved = await self.solve_recaptcha_with_retry(page, max_retries=3)
+            if solved:
                 await page.wait_for_timeout(3000)
                 print("✅ reCAPTCHA résolu !")
-            except Exception as exc:
-                print(f"❌ reCognizer a échoué: {type(exc).__name__}: {exc}")
+            else:
+                print("⚠️  reCognizer n'a pas pu résoudre le reCAPTCHA, navigation vers une page propre...")
                 # Continuer quand même - on va essayer de naviguer vers une page propre
 
         # 1. Effacer les sessions courtes expirées mais garder les cookies Keycloak longs
@@ -567,6 +602,7 @@ class TLSContactWatcher:
                         "TLS_SESSION_REQUIRED",
                         "TLS_AUTH_FAILED",
                         "TLS_HUMAN_CHALLENGE_REQUIRED",  # reCAPTCHA bloque → reconnexion auto avec reCognizer
+                        "TLS_RECAPTCHA_RETRY_EXHAUSTED",  # reCAPTCHA retry épuisé → reconnexion auto au prochain cycle
                     ):
                         print(f"⚠️  Renouvellement silencieux échoué ({refresh_error.error_type}) → Tentative de reconnexion automatique...")
                         try:
@@ -949,7 +985,14 @@ class TLSContactWatcher:
                         else:
                             consecutive_session_failures = 0
 
-                        if error_type == "TLS_HUMAN_CHALLENGE_REQUIRED":
+                        # reCAPTCHA retry épuisé : on attend simplement le prochain cycle
+                        if error_type == "TLS_RECAPTCHA_RETRY_EXHAUSTED":
+                            print("⏳ [RECAPTCHA] reCognizer a échoué 3 fois → On attend le prochain cycle de monitoring...")
+                            # On reset les compteurs d'erreurs pour ne pas déclencher d'alertes inutiles
+                            consecutive_session_failures = 0
+                            consecutive_challenges = 0
+                        # reCAPTCHA bloquant sans retry (cas ancien)
+                        elif error_type == "TLS_HUMAN_CHALLENGE_REQUIRED":
                             consecutive_challenges += 1
                             if consecutive_challenges == 1:
                                 notify_critical_error(
