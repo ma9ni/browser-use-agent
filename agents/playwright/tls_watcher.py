@@ -448,11 +448,15 @@ class TLSContactWatcher:
     async def auto_reconnect_with_recaptcha(self, context, page) -> PWPage:
         """
         Reconnexion complète autonome : efface la session courte expirée,
-        navigue vers le SSO, remplit le formulaire, résout le reCAPTCHA avec reCognizer,
+        navigue vers le SSO via le flux normal (centre → Prendre RDV → modale Oui → Se connecter),
+        remplit le formulaire Keycloak, résout le reCAPTCHA avec reCognizer,
         et sauvegarde la nouvelle session.
         
         Cette méthode est appelée quand la session Keycloak LONGUE a expiré
         (erreur TLS_SESSION_REQUIRED) pour rendre le monitoring 100% autonome.
+        
+        IMPORTANT : Suit exactement le même flux que check_once() pour garantir
+        la compatibilité avec la structure réelle des pages TLScontact.
         """
         print("🔄 [AUTO-RECONNECT] Session Keycloak expirée → Reconnexion autonome avec reCognizer...")
         
@@ -473,74 +477,149 @@ class TLSContactWatcher:
                 print("✅ reCAPTCHA résolu !")
             else:
                 print("⚠️  reCognizer n'a pas pu résoudre le reCAPTCHA, navigation vers une page propre...")
-                # Continuer quand même - on va essayer de naviguer vers une page propre
 
-        # 1. Effacer les sessions courtes expirées mais garder les cookies Keycloak longs
-        print("🧹 Nettoyage des sessions courtes expirées...")
-        cookies = await context.cookies()
-        # Conserver les cookies Keycloak de longue durée (KEYCLOAK_SESSION, etc.)
-        short_session_cookies = {"tls_auth", "tls_id"}
-        preserved_cookies = [
-            cookie for cookie in cookies if cookie.get("name") not in short_session_cookies
-        ]
+        # 1. Effacer TOUS les cookies pour une reconnexion propre
+        print("🧹 Nettoyage complet des cookies expirés...")
         await context.clear_cookies()
-        if preserved_cookies:
-            await context.add_cookies(preserved_cookies)
-        print(f"🍪 {len(preserved_cookies)} cookies conservés, {len(cookies) - len(preserved_cookies)} sessions courtes effacées.")
+        print("🍪 Tous les cookies ont été effacés pour une reconnexion propre.")
 
-        # 2. Naviguer vers la page de login (nouvelle page pour éviter les blocages)
-        print("🌐 Navigation vers la page de login...")
+        # 2. Naviguer vers la page du centre TLScontact (flux normal)
+        print("🌐 Navigation vers la page du centre TLScontact...")
         await page.goto(
-            "https://visas-fr.tlscontact.com/fr-fr/login",
+            TLS_TUNIS_URL,
             wait_until="domcontentloaded",
             timeout=30000,
         )
         await page.wait_for_timeout(2000)
 
-        # 3. Vérifier si on est déjà reconnecté via Keycloak longue session
-        page, reached_account = await self.wait_for_authenticated_page(
+        # 3. Attendre que Cloudflare passe (comme dans check_once)
+        await self.wait_for_cloudflare(page)
+
+        # 4. Gérer les cookies (comme dans check_once)
+        await self.handle_cookies(page)
+
+        # 5. Cliquer sur "Prendre rendez-vous" (mêmes sélecteurs que check_once)
+        print("🖱️  Clic sur 'Prendre rendez-vous'...")
+        rdv_btn = page.locator(
+            "button:has-text('Prendre rendez-vous'):visible, "
+            "a:has-text('Prendre rendez-vous'):visible"
+        ).first
+        
+        try:
+            await rdv_btn.wait_for(state="visible", timeout=20000)
+        except PlaywrightTimeoutError:
+            # Retry après Cloudflare
+            await self.wait_for_cloudflare(page)
+            try:
+                await rdv_btn.wait_for(state="visible", timeout=5000)
+            except PlaywrightTimeoutError:
+                print("⚠️  Bouton 'Prendre rendez-vous' non trouvé après retry")
+        
+        if await rdv_btn.count() > 0:
+            await rdv_btn.click()
+            await page.wait_for_timeout(1500)
+
+        # 6. Répondre aux questions de la modale (mêmes sélecteurs que check_once)
+        # Les modales utilisent button:has-text('Oui'), pas des radio buttons !
+        print("📋 Réponse aux questions de la modale...")
+        
+        # Première question "Oui"
+        ouis = page.locator("button:has-text('Oui'):visible")
+        if await ouis.count() > 0:
+            await ouis.first.click()
+            await page.wait_for_timeout(1000)
+
+        # Deuxième question "Oui" (si présente)
+        ouis2 = page.locator("button:has-text('Oui'):visible")
+        if await ouis2.count() > 0:
+            await ouis2.last.click()
+            await page.wait_for_timeout(1500)
+
+        # 7. Attendre et cliquer sur "SE CONNECTER" dans la modale (comme check_once)
+        print("🔐 Attente du bouton 'SE CONNECTER' dans la modale...")
+        modal = page.locator("div.fixed:has(button:has-text('Oui')), div[role='dialog']").last
+        modal_connect = modal.locator(
+            "a:has-text('SE CONNECTER'), button:has-text('SE CONNECTER')"
+        ).first
+        
+        try:
+            await modal_connect.wait_for(state="visible", timeout=10000)
+            # Utiliser evaluate pour bypass l'overlay qui bloque les clics normaux
+            await modal_connect.evaluate("btn => btn.click()")
+            print("✅ Clic sur 'SE CONNECTER' réussi (via evaluate) !")
+        except PlaywrightTimeoutError:
+            print("⚠️  Bouton 'SE CONNECTER' non trouvé dans la modale, tentative alternative...")
+            # Alternative : chercher directement le lien de connexion
+            connect_link = page.locator("a[href*='login']").first
+            if await connect_link.count() > 0:
+                await connect_link.evaluate("lnk => lnk.click()")
+                print("✅ Clic sur lien login alternatif réussi !")
+            else:
+                print("❌ Aucun bouton de connexion trouvé")
+
+        # 8. Attendre la redirection vers la page d'auth ou le compte
+        print("⏳ Attente de la redirection...")
+        page, reached_next = await self.wait_for_authenticated_page(
             context,
             page,
             timeout_sec=30,
         )
-        if reached_account and any(marker in page.url for marker in AUTHENTICATED_URL_MARKERS):
-            print("✅ Reconnexion automatique réussie via session Keycloak longue !")
+
+        # Vérifier si on est déjà authentifié (cas rare)
+        if any(marker in page.url for marker in AUTHENTICATED_URL_MARKERS):
+            print("✅ Reconnexion automatique réussie (redirection directe) !")
             return page
 
-        # 4. Si on est sur la page d'auth Keycloak, remplir le formulaire + reCAPTCHA
+        # 9. Si on est sur Keycloak, remplir le formulaire + reCAPTCHA
         if "auth" in page.url or "i2-auth" in page.url:
-            print("🔐 Formulaire d'authentification détecté → Remplissage automatique...")
+            print("🔐 Formulaire Keycloak détecté → Remplissage automatique...")
             page = await self.authenticate_tls_page(context, page)
             return page
 
-        # 5. Si on n'est ni sur le compte ni sur l'auth, essayer de cliquer sur "Se connecter"
-        print("🖱️  Recherche du bouton 'Se connecter'...")
-        connect_btn = page.locator(
-            "a:has-text('SE CONNECTER'), button:has-text('SE CONNECTER'), "
-            "a:has-text('Se connecter'), button:has-text('Se connecter'), "
-            "a[href*='login'], button:has-text('Connect')"
-        ).first
+        # 10. Fallback : chercher un formulaire sur n'importe quelle page
+        print("🔍 Recherche d'un formulaire de connexion sur la page actuelle...")
+        username_field = page.locator("input[type='email'], input[name='username'], #username").first
+        password_field = page.locator("input[type='password']").first
         
-        if await connect_btn.count() > 0:
-            await connect_btn.click()
-            await page.wait_for_timeout(3000)
+        if await username_field.count() > 0 and await password_field.count() > 0:
+            print("🔐 Formulaire de connexion détecté → Remplissage automatique...")
+            await username_field.fill(TLS_EMAIL)
+            await password_field.fill(TLS_PASSWORD)
             
-            page, reached_auth = await self.wait_for_authenticated_page(
-                context,
-                page,
-                timeout_sec=30,
-            )
+            # Résoudre le reCAPTCHA si présent
+            recaptcha = page.locator("iframe[title*='reCAPTCHA'], iframe[src*='recaptcha']").first
+            if await recaptcha.count():
+                solved = await self.solve_recaptcha_with_retry(page, max_retries=3)
+                if not solved:
+                    raise TLSWatcherError(
+                        "TLS_RECAPTCHA_RETRY_EXHAUSTED",
+                        "reCognizer n'a pas pu résoudre le reCAPTCHA après 3 tentatives.",
+                        page.url,
+                    )
             
-            if "auth" in page.url or "i2-auth" in page.url:
-                page = await self.authenticate_tls_page(context, page)
-                return page
-            if reached_account and any(marker in page.url for marker in AUTHENTICATED_URL_MARKERS):
-                print("✅ Reconnexion automatique réussie !")
-                return page
+            # Soumettre le formulaire
+            submit_btn = page.locator(
+                "#kc-login, button[type='submit'], input[type='submit'], "
+                "button:has-text('Se connecter'), button:has-text('SE CONNECTER')"
+            ).first
+            if await submit_btn.count() > 0:
+                await submit_btn.click()
+                await page.wait_for_timeout(3000)
+                
+                page, final_reached = await self.wait_for_authenticated_page(
+                    context, page, timeout_sec=45
+                )
+                if final_reached and any(marker in page.url for marker in AUTHENTICATED_URL_MARKERS):
+                    print("✅ Reconnexion automatique réussie via fallback !")
+                    return page
 
+        # Si tout a échoué, capturer un screenshot et lever l'erreur
+        error_screenshot_path = SCREENSHOTS_DIR / f"auto_reconnect_error_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
+        await page.screenshot(path=str(error_screenshot_path), full_page=True)
         raise TLSWatcherError(
             "TLS_AUTO_RECONNECT_FAILED",
-            f"Reconnexion automatique impossible (URL: {page.url}).",
+            f"Reconnexion automatique impossible (URL: {page.url}). "
+            f"Screenshot sauvegardé: {error_screenshot_path.name}",
             page.url,
         )
 
