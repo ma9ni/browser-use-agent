@@ -13,5 +13,4 @@ if __name__ == "__main__":
     else:
         message = "🚨 Test de notification WhatsApp depuis le module notify.py"
 
-    print(f"Message à envoyer : {message}")
-    send_whatsapp(message)
+    sys.exit(0 if send_whatsapp(message) else 1)

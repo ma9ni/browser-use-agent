@@ -49,5 +49,8 @@ tmp/
 .DS_Store
 tls_user_profile/
 screenshots/
+data/
 .model-cache/
 yolov8m-seg.pt
+
+profiles/

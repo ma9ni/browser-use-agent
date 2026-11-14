@@ -6,26 +6,133 @@ des créneaux de rendez-vous TLScontact pour le centre de Tunis.
 
 import asyncio
 import datetime
+import json
+import os
 import sys
+import tempfile
 import time
 from pathlib import Path
+from urllib.parse import urlparse
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from core.config import (
     TLS_TUNIS_URL,
+    TLS_USER_PROFILE_DIR,
+    PROFILES_DIR,
+    SCREENSHOTS_DIR,
     TLS_EMAIL,
     TLS_PASSWORD,
-    TLS_USER_PROFILE_DIR,
-    SCREENSHOTS_DIR,
 )
 from core.browser import BrowserManager
-from core.recaptcha import solve_recaptcha
 from core.notifier import (
     notify_slot_detected,
     notify_critical_error,
     notify_recovery,
     send_heartbeat_report,
 )
+
+
+TLS_STORAGE_STATE_PATH = PROFILES_DIR / "tls_storage_state.json"
+AUTHENTICATED_URL_MARKERS = ("travel-groups", "services", "appointment-booking")
+
+
+def tls_storage_state_is_valid(path: Path | str = TLS_STORAGE_STATE_PATH) -> bool:
+    """Vérifie qu'un snapshot TLS lisible contient au moins un cookie non expiré."""
+    state_path = Path(path)
+    if not state_path.is_file():
+        return False
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, TypeError, json.JSONDecodeError):
+        return False
+    cookies = state.get("cookies") if isinstance(state, dict) else None
+    if not isinstance(cookies, list):
+        return False
+    now = time.time()
+    return any(
+        isinstance(cookie, dict)
+        and cookie.get("value")
+        and str(cookie.get("domain") or "").lower().lstrip(".").endswith("tlscontact.com")
+        and (float(cookie.get("expires", -1) or -1) < 0 or float(cookie.get("expires", -1)) > now)
+        for cookie in cookies
+    )
+
+
+def tls_short_session_needs_refresh(
+    path: Path | str = TLS_STORAGE_STATE_PATH,
+    refresh_margin_seconds: int = 20 * 60,
+) -> bool:
+    """Indique si le jeton applicatif tls_id doit être renouvelé via le SSO."""
+    try:
+        state = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, TypeError, json.JSONDecodeError):
+        return True
+    cookies = state.get("cookies", []) if isinstance(state, dict) else []
+    deadline = time.time() + refresh_margin_seconds
+    return not any(
+        isinstance(cookie, dict)
+        and cookie.get("name") == "tls_id"
+        and str(cookie.get("domain") or "").lower().lstrip(".").endswith("tlscontact.com")
+        and float(cookie.get("expires", -1) or -1) > deadline
+        for cookie in cookies
+    )
+
+
+async def save_tls_browser_state(context, path: Path | str = TLS_STORAGE_STATE_PATH) -> Path:
+    """Sauvegarde cookies, localStorage et sessionStorage nécessaires au SSO TLS."""
+    state_path = Path(path).resolve()
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state = await context.storage_state()
+    session_storage_by_origin = {}
+    for page in context.pages:
+        if page.is_closed():
+            continue
+        try:
+            origin = await page.evaluate("window.location.origin")
+            if not str(origin).startswith(("http://", "https://")):
+                continue
+            items = await page.evaluate(
+                "Object.entries(window.sessionStorage).map(([name, value]) => ({name, value}))"
+            )
+            session_storage_by_origin[origin] = items
+        except Exception:
+            continue
+
+    state["_sessionStorage"] = session_storage_by_origin
+    fd, temporary_path = tempfile.mkstemp(prefix=".tls-state-", dir=state_path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            json.dump(state, output, ensure_ascii=False)
+        os.replace(temporary_path, state_path)
+    finally:
+        if os.path.exists(temporary_path):
+            os.unlink(temporary_path)
+    return state_path
+
+
+async def interactive_tls_login(timeout_seconds: int = 900) -> Path:
+    """Ouvre TLS dans Chrome pour une connexion et un CAPTCHA réalisés par l'utilisateur."""
+    manager = BrowserManager(user_data_dir=TLS_USER_PROFILE_DIR, headless=False)
+    try:
+        context, page = await manager.start()
+        await page.goto(TLS_TUNIS_URL, wait_until="domcontentloaded", timeout=30000)
+        print("\n🔐 Connexion TLScontact interactive")
+        print("1. Cliquez sur « Prendre rendez-vous » puis « SE CONNECTER ».")
+        print("2. Connectez-vous et réalisez vous-même le CAPTCHA/2FA si TLS le demande.")
+        print("3. Laissez la fenêtre ouverte jusqu'au message de confirmation.\n")
+
+        deadline = time.monotonic() + timeout_seconds
+        while time.monotonic() < deadline:
+            if any(marker in page.url for marker in AUTHENTICATED_URL_MARKERS):
+                await save_tls_browser_state(context, TLS_STORAGE_STATE_PATH)
+                print(f"✅ Session TLS sauvegardée : {TLS_STORAGE_STATE_PATH}")
+                return TLS_STORAGE_STATE_PATH
+            await page.wait_for_timeout(1000)
+        raise TimeoutError(
+            "Connexion TLS non détectée dans le délai imparti. Relancez `python main.py login-tls`."
+        )
+    finally:
+        await manager.stop()
 
 
 class TLSWatcherError(RuntimeError):
@@ -47,11 +154,17 @@ class TLSContactWatcher:
         timeout_sec: int = 60,
         months_to_check: int = 3,
         alert_on_critical: bool = True,
+        session_state_path: Path | str = TLS_STORAGE_STATE_PATH,
     ):
         self.headless = headless
         self.timeout_sec = timeout_sec
         self.months_to_check = months_to_check
         self.alert_on_critical = alert_on_critical
+        self.session_state_path = Path(session_state_path).resolve()
+
+    async def save_session_state(self, context) -> None:
+        """Persiste cookies et stockages éventuellement rafraîchis par TLScontact."""
+        await save_tls_browser_state(context, self.session_state_path)
 
     async def detect_anti_bot_block(self, page) -> str | None:
         """Détecte si la page est bloquée par un écran Cloudflare Turnstile ou similaire."""
@@ -153,17 +266,135 @@ class TLSContactWatcher:
         except Exception:
             pass
 
+    async def wait_for_authenticated_page(self, context, current_page, timeout_sec: int = 30, include_auth: bool = True):
+        """Suit la redirection de connexion, y compris si TLS ouvre un nouvel onglet."""
+        deadline = time.monotonic() + timeout_sec
+        latest_page = current_page
+
+        while time.monotonic() < deadline:
+            open_pages = [candidate for candidate in context.pages if not candidate.is_closed()]
+            for candidate in reversed(open_pages):
+                if candidate.url and candidate.url != "about:blank":
+                    latest_page = candidate
+                parsed = urlparse(candidate.url)
+                is_account = (
+                    parsed.scheme == "https"
+                    and parsed.hostname == "visas-fr.tlscontact.com"
+                    and any(marker in parsed.path for marker in AUTHENTICATED_URL_MARKERS)
+                )
+                is_auth = include_auth and parsed.scheme == "https" and parsed.hostname == "i2-auth.visas-fr.tlscontact.com"
+                if is_account or is_auth:
+                    if candidate is not current_page:
+                        print("🗂️  Redirection TLS ouverte dans un nouvel onglet ; bascule automatique...")
+                    candidate.set_default_timeout(self.timeout_sec * 1000)
+                    try:
+                        await candidate.bring_to_front()
+                    except Exception:
+                        pass
+                    return candidate, True
+            await asyncio.sleep(1)
+
+        return latest_page, False
+
+    async def authenticate_tls_page(self, context, page):
+        """Reconnecte une fois, puis exige une redirection effective vers le compte."""
+        parsed = urlparse(page.url)
+        if parsed.scheme != "https" or parsed.hostname != "i2-auth.visas-fr.tlscontact.com":
+            raise TLSWatcherError("TLS_AUTH_FAILED", "Serveur d'authentification TLS inattendu.")
+        if not TLS_EMAIL or not TLS_PASSWORD:
+            raise TLSWatcherError(
+                "TLS_SESSION_REQUIRED",
+                "Configurez TLS_EMAIL et TLS_PASSWORD ou lancez `python main.py login-tls`.",
+                page.url,
+            )
+
+        username = page.locator("#username, input[name='username'], input[type='email']").first
+        password = page.locator("#password, input[name='password'], input[type='password']").first
+        if not await username.count() or not await password.count():
+            raise TLSWatcherError(
+                "TLS_HUMAN_CHALLENGE_REQUIRED",
+                "Formulaire TLS inattendu ou vérification supplémentaire requise ; utilisez `python main.py login-tls`.",
+                page.url,
+            )
+        await username.fill(TLS_EMAIL)
+        await password.fill(TLS_PASSWORD)
+        recaptcha = page.locator("iframe[title*='reCAPTCHA'], iframe[src*='recaptcha']").first
+        if await recaptcha.count():
+            print("🧩 Résolution du reCAPTCHA avec reCognizer...")
+            try:
+                from core.recaptcha import solve_recaptcha
+                await solve_recaptcha(page)
+            except Exception as exc:
+                raise TLSWatcherError(
+                    "TLS_HUMAN_CHALLENGE_REQUIRED",
+                    f"reCognizer n'a pas validé le CAPTCHA ({type(exc).__name__}) ; utilisez `python main.py login-tls`.",
+                    page.url,
+                ) from exc
+
+        submit = page.locator("#kc-login, button[type='submit'], input[type='submit']").first
+        if not await submit.count():
+            raise TLSWatcherError("TLS_AUTH_FAILED", "Bouton de connexion TLS introuvable.", page.url)
+        await submit.click()
+        account, reached = await self.wait_for_authenticated_page(context, page, timeout_sec=45, include_auth=False)
+        if not reached:
+            raise TLSWatcherError(
+                "TLS_AUTH_FAILED",
+                "Connexion non confirmée : identifiants refusés, CAPTCHA ou vérification supplémentaire. "
+                "Vérifiez le compte avec `python main.py login-tls`.",
+                account.url,
+            )
+        print("✅ Connexion TLS confirmée.")
+        return account
+
+    async def refresh_short_session(self, context, page):
+        """Renouvelle tls_id/tls_auth via la session Keycloak déjà enregistrée."""
+        print("♻️  Renouvellement silencieux de la session courte TLS...")
+        cookies = await context.cookies()
+        preserved_cookies = [
+            cookie for cookie in cookies if cookie.get("name") not in {"tls_auth", "tls_id"}
+        ]
+        await context.clear_cookies()
+        if preserved_cookies:
+            await context.add_cookies(preserved_cookies)
+
+        await page.goto(
+            "https://visas-fr.tlscontact.com/fr-fr/login",
+            wait_until="domcontentloaded",
+            timeout=30000,
+        )
+        page, reached_account = await self.wait_for_authenticated_page(
+            context,
+            page,
+            timeout_sec=45,
+        )
+        if reached_account and any(marker in page.url for marker in AUTHENTICATED_URL_MARKERS):
+            print("✅ Session courte TLS renouvelée via Keycloak, sans CAPTCHA.")
+            return page
+
+        if "auth" in page.url:
+            return await self.authenticate_tls_page(context, page)
+
+        raise TLSWatcherError(
+            "TLS_SESSION_REFRESH_ERROR",
+            f"Le renouvellement silencieux n'a pas atteint le compte (URL: {page.url}).",
+            page.url,
+        )
+
     async def check_once(self, send_critical_whatsapp: bool | None = None) -> dict:
         """Exécute une vérification unique du calendrier TLScontact avec diagnostic strict."""
         should_alert = self.alert_on_critical if send_critical_whatsapp is None else send_critical_whatsapp
 
-        if not TLS_EMAIL or not TLS_PASSWORD:
-            msg = "Identifiants TLS_EMAIL ou TLS_PASSWORD manquants dans .env"
+        state_valid = tls_storage_state_is_valid(self.session_state_path)
+        if not state_valid and (not TLS_EMAIL or not TLS_PASSWORD):
+            msg = (
+                "Session TLS absente, invalide ou expirée. "
+                "Exécutez `python main.py login-tls` pour la renouveler manuellement."
+            )
             print(f"[!] ERREUR : {msg}")
             return {
                 "success": False,
                 "slots_found": False,
-                "error_type": "CONFIG_ERROR",
+                "error_type": "TLS_SESSION_REQUIRED",
                 "details": msg,
                 "slots_list": [],
                 "url": "",
@@ -183,8 +414,12 @@ class TLSContactWatcher:
         page = None
 
         try:
-            _, page = await manager.start()
+            context, page = await manager.start(storage_state_path=self.session_state_path if state_valid else None)
             page.set_default_timeout(self.timeout_sec * 1000)
+
+            if not state_valid or tls_short_session_needs_refresh(self.session_state_path):
+                page = await self.refresh_short_session(context, page)
+                await self.save_session_state(context)
 
             # 1. Navigation directe vers le centre de Tunis
             print("🌐 [1/6] Navigation vers la page TLScontact Tunis...")
@@ -234,14 +469,13 @@ class TLSContactWatcher:
             await modal_connect.wait_for(state="visible", timeout=10000)
             await modal_connect.click()
 
-            # 4. Authentification (si non connectée)
-            print("🔑 [4/6] Authentification en cours...")
-            reached_next = False
-            for _ in range(25):
-                if any(k in page.url for k in ["auth", "travel-groups", "appointment", "services"]):
-                    reached_next = True
-                    break
-                await page.wait_for_timeout(1000)
+            # 4. Validation de la session restaurée ou reconnexion au compte.
+            print("🔑 [4/6] Validation de la session sauvegardée...")
+            page, reached_next = await self.wait_for_authenticated_page(
+                context,
+                page,
+                timeout_sec=30,
+            )
 
             if not reached_next:
                 cf_block = await self.detect_anti_bot_block(page)
@@ -254,38 +488,8 @@ class TLSContactWatcher:
                 )
 
             if "auth" in page.url:
-                username_input = page.locator("#email-input-field, input#username, input[name='username']").first
-                await username_input.wait_for(state="visible", timeout=15000)
-                await username_input.fill(TLS_EMAIL)
-
-                password_input = page.locator("#password-input-field, input#password, input[name='password']").first
-                await password_input.fill(TLS_PASSWORD)
-
-                # Le solveur agit sur cette même page et valide la case ou le puzzle si nécessaire.
-                recaptcha_frame = page.frame_locator("iframe[title*='reCAPTCHA'], iframe[src*='recaptcha']").first
-                recaptcha_anchor = recaptcha_frame.locator("#recaptcha-anchor, .recaptcha-checkbox").first
-                try:
-                    await recaptcha_anchor.wait_for(state="visible", timeout=5000)
-                except PlaywrightTimeoutError:
-                    pass
-                else:
-                    print("🤖 Validation reCAPTCHA avec reCognizer...")
-                    try:
-                        await solve_recaptcha(page)
-                    except Exception as e:
-                        raise TLSWatcherError(
-                            "RECAPTCHA_SOLVE_FAILED",
-                            f"reCognizer n'a pas résolu le reCAPTCHA : {type(e).__name__}: {e}",
-                            page.url,
-                        ) from e
-                    print("✅ reCAPTCHA validé ; vérification de la connexion après soumission...")
-
-                login_btn = page.locator("button#btn-login, button:has-text('Se connecter'), input[type='submit']").first
-                await login_btn.wait_for(state="visible", timeout=10000)
-                try:
-                    await login_btn.click()
-                except Exception:
-                    await login_btn.click(force=True)
+                page = await self.authenticate_tls_page(context, page)
+                await self.save_session_state(context)
 
             # 5. Sélection du dossier dans le groupe de voyage
             print("📂 [5/6] Sélection du dossier de demande...")
@@ -313,6 +517,7 @@ class TLSContactWatcher:
                 )
 
             await page.wait_for_timeout(2000)
+            await self.save_session_state(context)
 
             if "travel-groups" in page.url:
                 select_btn = page.locator("button[name='formGroupId'], button:has-text('Sélectionner')").first
@@ -388,10 +593,13 @@ class TLSContactWatcher:
                 slot_buttons = page.locator("button.appointment-slot, button.slot-available, button.btn-slot:not([disabled]), .slot:not(.disabled)")
                 count_slots = await slot_buttons.count()
 
-                if count_slots > 0:
+                for i in range(count_slots):
+                    slot = slot_buttons.nth(i)
+                    if not await slot.is_visible() or not await slot.is_enabled():
+                        continue
                     available_slots_found = True
-                    for i in range(min(5, count_slots)):
-                        txt = await slot_buttons.nth(i).inner_text()
+                    if len(detected_slots) < 5:
+                        txt = await slot.inner_text()
                         if txt.strip():
                             detected_slots.append(txt.strip())
 
@@ -410,14 +618,19 @@ class TLSContactWatcher:
                 result["details"] = f"CRÉNEAU DISPONIBLE DÉTECTÉ ({slots_text})"
                 print(f"\n🎉🎉🎉 ALERTE : {result['details']} ! 🎉🎉🎉")
 
-                screenshot_path = SCREENSHOTS_DIR / f"slots_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
-                await page.screenshot(path=str(screenshot_path), full_page=True)
+                try:
+                    screenshot_path = SCREENSHOTS_DIR / f"slots_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
+                    await page.screenshot(path=str(screenshot_path), full_page=True)
+                except Exception:
+                    print("⚠️ Capture du créneau impossible ; l'alerte sera tout de même envoyée.")
 
                 print("📲 Envoi immédiat de l'alerte WhatsApp...")
                 notify_slot_detected(center_name="Tunis", slots_text=slots_text, booking_url=page.url)
             else:
                 result["details"] = "Aucun créneau disponible actuellement (calendrier vérifié)."
                 print(f"ℹ️  {result['details']}")
+
+            await self.save_session_state(context)
 
         except TLSWatcherError as e:
             result["success"] = False
@@ -476,6 +689,7 @@ class TLSContactWatcher:
         window_errors = 0
         consecutive_errors = 0
         consecutive_missing_dossier = 0
+        consecutive_challenges = 0
         last_error_details = ""
         window_start = datetime.datetime.now()
         interval_seconds = interval_minutes * 60
@@ -502,6 +716,7 @@ class TLSContactWatcher:
                     window_success += 1
                     consecutive_errors = 0
                     consecutive_missing_dossier = 0
+                    consecutive_challenges = 0
                     print(f">>> [OK] Exécution #{total_runs} terminée en {elapsed:.1f}s.")
                 else:
                     window_errors += 1
@@ -538,6 +753,37 @@ class TLSContactWatcher:
                             sys.exit(2)
                     else:
                         consecutive_missing_dossier = 0
+
+                        if error_type in ("TLS_SESSION_REQUIRED", "TLS_AUTH_FAILED"):
+                            print("🛑 [SESSION TLS] Reconnexion manuelle requise ; arrêt du monitoring.")
+                            notify_critical_error(
+                                title="Session TLScontact à renouveler",
+                                error_details=last_error_details,
+                                current_url=res.get("url", ""),
+                                action_required="Lancez `python main.py login-tls`, validez la connexion, puis redémarrez le watcher.",
+                            )
+                            sys.exit(3)
+
+                        if error_type == "TLS_HUMAN_CHALLENGE_REQUIRED":
+                            consecutive_challenges += 1
+                            if consecutive_challenges == 1:
+                                notify_critical_error(
+                                    title="Vérification TLScontact requise",
+                                    error_details=last_error_details,
+                                    current_url=res.get("url", ""),
+                                    action_required="Vérifiez le CAPTCHA ou la connexion avec `python main.py login-tls` ; nouvelle tentative au prochain passage.",
+                                )
+                            if consecutive_challenges >= 3:
+                                print("🛑 [SESSION TLS] Trois vérifications impossibles ; arrêt pour éviter les tentatives répétées.")
+                                notify_critical_error(
+                                    title="Surveillance TLScontact arrêtée",
+                                    error_details=last_error_details,
+                                    current_url=res.get("url", ""),
+                                    action_required="Lancez `python main.py login-tls` puis redémarrez le watcher.",
+                                )
+                                sys.exit(3)
+                        else:
+                            consecutive_challenges = 0
 
                         # Cas 2 : Échecs techniques consécutifs (ex: 3 fois de suite, puis tous les 12 passages)
                         if consecutive_errors == max_consecutive_error_alerts or (

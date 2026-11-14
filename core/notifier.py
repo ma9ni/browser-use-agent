@@ -4,8 +4,9 @@ Envoie des alertes immédiates en cas de créneau détecté et des rapports Hear
 """
 
 import datetime
-import urllib.parse
+
 import requests
+
 from core.config import WHATSAPP_PHONE, WHATSAPP_API_KEY
 
 
@@ -18,19 +19,29 @@ def send_whatsapp(message: str) -> bool:
         print("[!] WHATSAPP_PHONE ou WHATSAPP_API_KEY non configuré dans .env")
         return False
 
-    encoded_msg = urllib.parse.quote_plus(message)
-    url = f"https://api.callmebot.com/whatsapp.php?phone={WHATSAPP_PHONE}&text={encoded_msg}&apikey={WHATSAPP_API_KEY}"
-
     try:
-        response = requests.get(url, timeout=15)
+        response = requests.get(
+            "https://api.callmebot.com/whatsapp.php",
+            params={"phone": WHATSAPP_PHONE, "text": message, "apikey": WHATSAPP_API_KEY},
+            timeout=15,
+            allow_redirects=False,
+        )
         if response.status_code == 200:
-            print("✅ Notification WhatsApp envoyée avec succès !")
+            print("✅ CallMeBot a répondu HTTP 200 ; la livraison WhatsApp n'est pas confirmée.")
             return True
+        if response.status_code == 403:
+            print("⚠️ CallMeBot : refus HTTP 403. Vérifiez la configuration, l'autorisation du service et les éventuels blocages externes.")
         else:
-            print(f"⚠️ Erreur CallMeBot ({response.status_code}) : {response.text}")
-            return False
-    except Exception as e:
-        print(f"❌ Erreur réseau lors de l'envoi WhatsApp : {e}")
+            print(f"⚠️ CallMeBot : réponse HTTP {response.status_code}, notification non confirmée.")
+        return False
+    except requests.Timeout:
+        print("❌ Délai CallMeBot dépassé ; l'envoi peut avoir été traité, vérifiez avant de réessayer.")
+        return False
+    except requests.RequestException:
+        print("❌ Erreur réseau lors de l'envoi WhatsApp ; notification non confirmée.")
+        return False
+    except Exception:
+        print("❌ Erreur inattendue lors de l'envoi WhatsApp ; notification non confirmée.")
         return False
 
 

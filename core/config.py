@@ -18,6 +18,11 @@ load_dotenv(PROJECT_ROOT / ".env")
 TLS_EMAIL = os.getenv("TLS_EMAIL", "")
 TLS_PASSWORD = os.getenv("TLS_PASSWORD", "")
 
+# Identifiants LinkedIn
+LINKEDIN_EMAIL = os.getenv("LINKEDIN_EMAIL", "")
+LINKEDIN_PASSWORD = os.getenv("LINKEDIN_PASSWORD", "")
+LINKEDIN_LI_AT = os.getenv("LINKEDIN_LI_AT", "").strip()
+
 # Notification WhatsApp (CallMeBot)
 WHATSAPP_PHONE = os.getenv("WHATSAPP_PHONE", "33748252778")
 WHATSAPP_API_KEY = os.getenv("WHATSAPP_API_KEY", "1635718")
@@ -35,15 +40,24 @@ PROMPTS_DIR = PROJECT_ROOT / "prompts"
 PROFILES_DIR = PROJECT_ROOT / "profiles"
 SCREENSHOTS_DIR = PROJECT_ROOT / "screenshots"
 TLS_USER_PROFILE_DIR = PROJECT_ROOT / "tls_user_profile"
+DATA_DIR = PROJECT_ROOT / "data"
+
+# Base de données unique FreelanceFlow (SQLite unifié compatible migration PostgreSQL)
+FREELANCEFLOW_DB_NAME = "freelanceflow.db"
+FREELANCEFLOW_DB = DATA_DIR / FREELANCEFLOW_DB_NAME
 
 # S'assurer de la présence des répertoires
 SCREENSHOTS_DIR.mkdir(exist_ok=True)
 PROFILES_DIR.mkdir(exist_ok=True)
 TLS_USER_PROFILE_DIR.mkdir(exist_ok=True)
+DATA_DIR.mkdir(exist_ok=True)
 
 # URLs TLScontact
 TLS_TUNIS_URL = "https://visas-fr.tlscontact.com/fr-fr/country/tn/vac/tnTUN2fr"
 TLS_APPOINTMENT_URL_PATTERN = "/workflow/appointment-booking/tnTUN2fr"
+
+# URLs Free-Work
+FREEWORK_JOBS_URL = "https://www.free-work.com/fr/tech-it/jobs"
 
 
 def get_sensitive_data() -> dict:
@@ -53,4 +67,8 @@ def get_sensitive_data() -> dict:
         secrets["tls_email"] = TLS_EMAIL
     if TLS_PASSWORD:
         secrets["tls_password"] = TLS_PASSWORD
+    if LINKEDIN_EMAIL:
+        secrets["linkedin_email"] = LINKEDIN_EMAIL
+    if LINKEDIN_PASSWORD:
+        secrets["linkedin_password"] = LINKEDIN_PASSWORD
     return secrets

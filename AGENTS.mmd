@@ -1,0 +1,138 @@
+graph TD
+    %% =========================================================================
+    %% FREELANCEFLOW / PROSPECTING OS - ARCHITECTURE DES AGENTS & CONNECTEURS
+    %% =========================================================================
+
+    subgraph ECOSYSTEME_SOURCES ["🌐 ÉCOSYSTÈME DES SOURCES DE MISSIONS & LEADS"]
+        direction TB
+        subgraph S_FR ["🇫🇷 Plateformes IT France"]
+            SRC_FW["Free-Work"]
+            SRC_CP["Cherry Pick"]
+            SRC_CW["Collective.work"]
+            SRC_WLD["WeLoveDevs"]
+            SRC_LH["LeHibou"]
+            SRC_FC["Freelance.com"]
+            SRC_MALT["Malt (Gap)"]
+            SRC_COMET["Comet (Gap)"]
+            SRC_CDC["Crème de la Crème (Gap)"]
+        end
+
+        subgraph S_INTL ["🌍 International ($ USD)"]
+            SRC_ROK["RemoteOK (API)"]
+            SRC_WWR["WeWorkRemotely (RSS)"]
+            SRC_REMOTIVE["Remotive (API)"]
+            SRC_UPWORK["Upwork (Gap)"]
+            SRC_ARC["Arc.dev (Gap)"]
+        end
+
+        subgraph S_B2B ["💼 Décideurs & Levées Tech"]
+            SRC_LI_POSTS["LinkedIn Posts & Leads"]
+            SRC_MADDY["Maddyness Levées"]
+            SRC_FWEB["FrenchWeb Levées"]
+            SRC_GOUV["API Recherche Entreprises Gouv"]
+        end
+
+        subgraph S_SCOUT ["🔭 Web Discovery Live"]
+            SRC_LIVE["Moteurs Web Live (Google / Yahoo)"]
+        end
+    end
+
+    subgraph AUTH_LAYER ["🔐 COUCHE D'AUTHENTIFICATION & SESSIONS PERSISTANTES"]
+        direction TB
+        LOGIN_CMD["CLI : python main.py login-<source>"]
+        PROFILES_DIR["Dossier Profil : profiles/<source>/"]
+        STORAGE_STATE["Snapshot JSON : profiles/<source>_storage_state.json"]
+        LOGIN_CMD --> PROFILES_DIR --> STORAGE_STATE
+    end
+
+    subgraph CONNECTEURS ["🤖 CONNECTEURS DÉDIÉS (STRUCTURE MODULAIRE CANONIQUE)"]
+        direction TB
+        CONN_FW["Playwright SSR : freework_scraper.py"]
+        CONN_CP["Next.js Hydration : cherrypick_scraper.py"]
+        CONN_CW["API Interne : collective_scraper.py"]
+        CONN_WLD["Algolia Engine : welovedevs_scraper.py"]
+        CONN_LH["Algolia Engine : lehibou_scraper.py"]
+        CONN_FC["Web Scraper : freelancecom_scraper.py"]
+        CONN_INTL["API JSON & RSS : international_scraper.py"]
+        CONN_LI["Playwright Persistent : linkedin_posts_scraper.py"]
+        CONN_FUND["HTML & Regex : funding_scraper.py"]
+        CONN_ENRICH["API Gouv & DNS MX : company_enricher.py"]
+        CONN_SCOUT["Live Web Discovery : source_scout.py"]
+
+        TEMPLATE_CONN["📐 Template Connecteur Futur<br/>• scrape_all()<br/>• normalize_item()<br/>• Session Persistante si auth requise"]
+    end
+
+    subgraph NORMALISATION ["⚙️ PIPELINE DE NORMALISATION & DÉDOUBLONNAGE"]
+        direction TB
+        STORE["core/mission_store.py<br/>• Normalisation canonique<br/>• Dédoublonnage par slug / ID<br/>• Détection des mises à jour & fusions"]
+    end
+
+    subgraph DATABASE ["💾 STOCKAGE UNIQUE : data/freelanceflow.db"]
+        direction TB
+        T_MISSIONS[("table: missions<br/>470+ opportunités")]
+        T_CONTACTS[("table: contacts<br/>290+ décideurs/leads")]
+        T_COMPANIES[("table: companies<br/>250+ entreprises")]
+        T_FUNDINGS[("table: fundings<br/>164 levées")]
+        T_SOURCES[("table: discovered_sources<br/>92 plateformes & veille gap")]
+        T_PITCHES[("table: outreach_pitches<br/>Pitches cold email")]
+    end
+
+    subgraph INTELLIGENCE ["🧠 MOTEURS D'INTELLIGENCE & ACTION"]
+        direction TB
+        MATCHER["agents/intelligence/funding_matcher.py<br/>Corrélation Startup post-levée ➔ Fondateur ➔ Pitch Cloud/SRE"]
+        SCOUT_ENGINE["agents/intelligence/source_scout.py<br/>Cartographie 89+ sources & Radar autonome"]
+        NOTIFIER["core/notifier.py<br/>Alertes WhatsApp CallMeBot"]
+    end
+
+    %% Relations Sources -> Connecteurs
+    SRC_FW --> CONN_FW
+    SRC_CP --> CONN_CP
+    SRC_CW --> CONN_CW
+    SRC_WLD --> CONN_WLD
+    SRC_LH --> CONN_LH
+    SRC_FC --> CONN_FC
+    SRC_ROK --> CONN_INTL
+    SRC_WWR --> CONN_INTL
+    SRC_REMOTIVE -.-> TEMPLATE_CONN
+    SRC_MALT -.-> TEMPLATE_CONN
+    SRC_COMET -.-> TEMPLATE_CONN
+    SRC_LI_POSTS --> CONN_LI
+    SRC_MADDY --> CONN_FUND
+    SRC_FWEB --> CONN_FUND
+    SRC_GOUV --> CONN_ENRICH
+    SRC_LIVE --> CONN_SCOUT
+
+    %% Auth Layer Link
+    STORAGE_STATE -. Injection Session .-> CONN_LI
+    STORAGE_STATE -. Injection Future .-> TEMPLATE_CONN
+
+    %% Connecteurs -> Store
+    CONN_FW --> STORE
+    CONN_CP --> STORE
+    CONN_CW --> STORE
+    CONN_WLD --> STORE
+    CONN_LH --> STORE
+    CONN_FC --> STORE
+    CONN_INTL --> STORE
+    CONN_LI --> STORE
+    CONN_FUND --> STORE
+    CONN_ENRICH --> STORE
+    CONN_SCOUT --> STORE
+    TEMPLATE_CONN -.-> STORE
+
+    %% Store -> Database
+    STORE --> T_MISSIONS
+    STORE --> T_CONTACTS
+    STORE --> T_COMPANIES
+    STORE --> T_FUNDINGS
+    STORE --> T_SOURCES
+
+    %% Database -> Intelligence
+    T_FUNDINGS --> MATCHER
+    T_CONTACTS --> MATCHER
+    MATCHER --> T_PITCHES
+    T_SOURCES --> SCOUT_ENGINE
+
+    %% Outputs & Notifications
+    MATCHER --> NOTIFIER
+    SCOUT_ENGINE --> NOTIFIER

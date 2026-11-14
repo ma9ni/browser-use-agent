@@ -56,7 +56,7 @@ def create_controller() -> Controller:
 def get_llm():
     """Initialise le modèle LLM approprié (OpenRouter ou Gemini)."""
     if USE_OPENROUTER:
-        from browser_use.llm.openrouter import ChatOpenRouter
+        from browser_use.llm.openrouter.chat import ChatOpenRouter
         return ChatOpenRouter(
             model=OPENROUTER_MODEL,
             api_key=OPENROUTER_API_KEY,
@@ -85,7 +85,20 @@ class LLMBrowserAgent:
         print(f"🖥️  Affichage : {'Arrière-plan (headless)' if self.headless else 'Fenêtre visible'}")
         print("--------------------------------------------------------------------------------")
 
-        browser = Browser(browser_profile=BrowserProfile(headless=self.headless))
+        # Profil persistant par site : les cookies de session sont conservés entre deux lancements
+        profile_kwargs = {"headless": self.headless}
+        if "linkedin.com" in task_prompt.lower():
+            from core.config import PROFILES_DIR
+            linkedin_dir = PROFILES_DIR / "linkedin"
+            linkedin_dir.mkdir(parents=True, exist_ok=True)
+            profile_kwargs["user_data_dir"] = str(linkedin_dir)
+            # Même binaire que la commande `login` (vrai Google Chrome) pour relire les cookies
+            import shutil
+            chrome_bin = shutil.which("google-chrome") or shutil.which("google-chrome-stable")
+            if chrome_bin:
+                profile_kwargs["executable_path"] = chrome_bin
+            print(f"🍪 Profil persistant : {linkedin_dir}")
+        browser = Browser(browser_profile=BrowserProfile(**profile_kwargs))
         try:
             agent = Agent(
                 task=task_prompt,

@@ -1,215 +1,222 @@
-# 🚀 Browser Automation & AI Agents Suite
+# 🚀 FreelanceFlow / Prospecting OS
 
-Une suite complète, modulaire et professionnelle d'automatisation de navigateur web combinant :
-1. **Agents Playwright Déterministes (0$ LLM)** : ultra-rapides, gratuits, contournement natif anti-bot & Cloudflare.
-2. **Agents IA Browser-Use (LLM)** : pilotés par modèles de langage (Google Gemini ou OpenRouter) pour explorer le web à partir de prompts en langage naturel.
-3. **Système d'Alerte WhatsApp & Heartbeat** : alertes instantanées dès l'ouverture d'un créneau et rapports de bon fonctionnement périodiques.
-4. **Intégration IDE (PyCharm / IntelliJ)** : 7 Run Configurations prêtes à l'emploi (1-clic pour exécuter ou déboguer).
+**Système d'automatisation et de prospection commerciale B2B pour freelances tech seniors (DevOps, SRE, Cloud, Kubernetes, Data, Python, Java).**
+
+FreelanceFlow surveille l'intégralité de l'écosystème de recrutement (France, International en $ USD, Réseaux sociaux B2B, Levées de fonds) pour détecter les opportunités en temps réel, identifier les décideurs (Fondateurs, CTOs, Tech Leads) et générer des propositions d'accompagnement sur-mesure à 0$ de coût LLM.
 
 ---
 
-## 📁 Architecture Modulaire du Projet
+## 🎯 1. Philosophie d'Architecture : Un Connecteur Dédié par Source
+
+L'objectif fondamental du projet est de dédier **pour chaque source son propre script/connecteur spécialisé** tout en maintenant rigoureusement la **même structure canonique** :
+
+1. **Structure Modulaire Homogène** :
+   - Initialisation standardisée : `__init__(self, queries=None, location=..., min_tjm=..., output_dir=...)`
+   - Méthode de collecte : `async def scrape_all(self) -> dict`
+   - Normalisation canonique : `def normalize_item(self, item) -> dict | None`
+   - Persistance unique : délégation à `core/mission_store.py` qui centralise et dédoublonne tout dans [data/freelanceflow.db](file:///home/ahmed/IdeaProjects/browser-use-demo/data/freelanceflow.db).
+
+2. **Stratégie d'Authentification (Comme LinkedIn)** :
+   Si une source nécessite une authentification ou propose un catalogue privé (ex: *Malt, Comet, Upwork, Indeed, Freelance.com*) :
+   - On crée un compte dédié pour la plateforme.
+   - On lance la commande interactive dédiée : `python main.py login-<source>` (ex: `python main.py login-linkedin`).
+   - Une fenêtre Chrome visible s'ouvre avec un profil persistant dans `profiles/<source>/`. L'utilisateur valide une seule fois ses identifiants et son 2FA.
+   - La session est automatiquement exportée sous forme de snapshot dans `profiles/<source>_storage_state.json`.
+   - **Toutes les collectes ultérieures s'exécutent en arrière-plan (`--headless`) de manière 100% autonome, sans jamais redemander de mot de passe ni de 2FA.**
+
+3. **0$ de Coût LLM** :
+   Priorité absolue aux APIs JSON ouvertes, flux RSS officiels et sélecteurs Playwright déterministes.
+
+Pour plus de détails sur l'architecture, consultez [AGENTS.md](file:///home/ahmed/IdeaProjects/browser-use-demo/AGENTS.md) et le diagramme [AGENTS.mmd](file:///home/ahmed/IdeaProjects/browser-use-demo/AGENTS.mmd).
+
+---
+
+## 📁 Structure du Projet
 
 ```text
 browser-use-demo/
 │
-├── .idea/
-│   └── runConfigurations/        # 🎯 Configurations d'exécution PyCharm / IntelliJ
-│       ├── ⚡ Playwright TLS - Single Check
-│       ├── ⚡ Playwright TLS - Monitor Continuous (Headless)
-│       ├── ⚡ Playwright TLS - Monitor Continuous (Visible)
-│       ├── 🤖 Agent LLM - TLS (prompts/tls.txt)
-│       ├── 🤖 Agent LLM - Freework SRE
-│       ├── 📋 Agent LLM - List Prompts
-│       └── 📲 WhatsApp - Test Notification
+├── .idea/runConfigurations/      # 🎯 Run Configurations 1-Clic pour IntelliJ / PyCharm
+│   ├── 🚀 FreelanceFlow - Master Pipeline (All in One)
+│   ├── 🌍 International - RemoteOK and WWR (USD)
+│   ├── 🎯 B2B Pitches - Match Fundings to Founders
+│   ├── 🔭 Scout - Discover and Probe New Sources
+│   └── ... (Connecteurs individuels Free-Work, Cherry Pick, LeHibou, LinkedIn, etc.)
 │
-├── agents/                       # Vos agents d'automatisation
-│   ├── playwright/               # Agents déterministes (0$ LLM, ultra-rapides)
-│   │   ├── __init__.py
-│   │   └── tls_watcher.py        # Agent TLScontact Tunis (anti-bot, créneaux)
-│   └── llm/                      # Agents IA Browser-Use
-│       ├── __init__.py
-│       └── browser_agent.py      # Agent piloté par IA (Gemini / OpenRouter)
+├── agents/                       # Connecteurs & Moteurs Métier
+│   ├── playwright/               # Connecteurs déterministes (0$ LLM)
+│   │   ├── freework_scraper.py       # Free-Work (SSR, filtres TJM, localisation)
+│   │   ├── cherrypick_scraper.py     # Cherry Pick (Extraction JSON Next.js)
+│   │   ├── collective_scraper.py     # Collective.work (API interne REST/GraphQL)
+│   │   ├── welovedevs_scraper.py     # WeLoveDevs (Index Algolia public)
+│   │   ├── lehibou_scraper.py        # LeHibou (Index Algolia & filtres TJM stricts)
+│   │   ├── freelancecom_scraper.py   # Freelance.com (Portail grands comptes)
+│   │   ├── international_scraper.py  # RemoteOK (API JSON) & WeWorkRemotely (RSS)
+│   │   ├── linkedin_posts_scraper.py # LinkedIn Posts récents & Décideurs (Session persistante)
+│   │   ├── funding_scraper.py        # Maddyness & FrenchWeb (Levées de fonds tech)
+│   │   └── tls_watcher.py            # Surveillance créneaux visa (TLScontact)
+│   │
+│   ├── intelligence/             # Moteurs d'Intelligence B2B & Découverte
+│   │   ├── funding_matcher.py        # Corrélation Startups post-levée ➔ Fondateurs ➔ Cold Emails
+│   │   ├── source_scout.py           # Détecteur Web Live & Audit Qualité des données
+│   │   └── source_catalog.py         # Registre certifié de 89 plateformes (P1/P2/P3)
+│   │
+│   ├── enrichment/               # Moteurs d'Enrichissement
+│   │   └── company_enricher.py       # API Gouv Recherche Entreprises (SIREN, Dirigeants) & DNS MX
+│   │
+│   └── llm/                      # Agents IA Exploratoires (Optionnels)
+│       └── browser_agent.py          # Browser-Use piloté par Gemini / OpenRouter
 │
-├── core/                         # Moteur & Utilitaires partagés
-│   ├── __init__.py
-│   ├── browser.py                # Gestionnaire Chrome (anti-détection, CDP, Workspaces)
-│   ├── config.py                 # Configuration centrale .env & protection des secrets
-│   └── notifier.py               # Alertes et rapports Heartbeat WhatsApp (CallMeBot)
+├── core/                         # Moteur Fondamental & Persistance
+│   ├── config.py                 # Chemins, .env et paramètres de configuration
+│   ├── mission_store.py          # Gestionnaire SQLite canonique unique (dédoublonnage, fusions)
+│   ├── browser.py                # Gestionnaire Playwright (anti-détection, stealth)
+│   └── notifier.py               # Alertes et rapports WhatsApp (CallMeBot)
 │
-├── prompts/                      # Banques de prompts pour vos agents IA
-│   ├── tls.txt                   # Parcours TLS optimisé
-│   ├── freework_sre.txt          # Recherche missions freelances
-│   ├── hacker_news.txt           # Veille tech
-│   └── leboncoin_olivier.txt     # Recherche immo / annonces
+├── data/                         # Stockage Unique (Zéro fichier orphelin JSON/CSV)
+│   └── freelanceflow.db          # Base SQLite consolidée (missions, contacts, levées, pitches)
 │
-├── screenshots/                  # Captures d'écran de validation et diagnostics
-├── tls_user_profile/             # Profil navigateur persistant (sessions, cookies)
+├── profiles/                     # Sessions et profils persistants
+│   ├── linkedin/                 # Profil Chrome persistant LinkedIn
+│   └── linkedin_storage_state.json # Snapshot réutilisable de la session connectée
 │
-├── main.py                       # 🌟 Point d'entrée CLI unifié et intuitif
-├── playwright_tls.py             # Raccourci rétrocompatible Agent TLS (0$)
-├── run_agent.py                  # Raccourci rétrocompatible Agent IA
-└── notify.py                     # Raccourci rétrocompatible WhatsApp
+├── tests/                        # Suite complète de tests unitaires (104 tests, 100% OK)
+├── main.py                       # 🌟 Point d'entrée CLI unifié
+└── AGENTS.mmd                    # Diagramme d'architecture Mermaid
 ```
 
 ---
 
-## 🖥️ 1. Utilisation dans PyCharm / IntelliJ IDEA
+## 🚀 2. Démarrage Rapide
 
-Toutes les configurations d'exécution sont préconfigurées. Dans la barre d'outils en haut de votre IDE, sélectionnez simplement la commande dans le menu déroulant :
-
-| Configuration dans PyCharm / IntelliJ | Description |
-| :--- | :--- |
-| `⚡ Playwright TLS - Single Check` | Vérification unique du calendrier TLScontact en ~15s (0$ LLM) |
-| `⚡ Playwright TLS - Monitor Continuous (Headless)` | Surveillance 24/7 en arrière-plan sans fenêtre intrusive (Workspace 4) |
-| `⚡ Playwright TLS - Monitor Continuous (Visible)` | Surveillance continue avec fenêtre Chrome visible à l'écran |
-| `🤖 Agent LLM - TLS (prompts/tls.txt)` | Exécute l'agent IA Browser-Use avec le prompt TLS |
-| `🤖 Agent LLM - Freework SRE` | Exécute l'agent IA Browser-Use sur Freework |
-| `📋 Agent LLM - List Prompts` | Affiche la liste des prompts disponibles |
-| `📲 WhatsApp - Test Notification` | Envoie un message WhatsApp pour tester la clé CallMeBot |
-
----
-
-## ⚡ 2. Agent Playwright TLScontact (100% Gratuit / 0$ LLM)
-
-Idéal pour surveiller en continu l'ouverture de créneaux de rendez-vous TLScontact sans consommer de tokens d'IA.
-
-### Caractéristiques :
-- **0$ de coût** : Zéro appel API payant.
-- **Ultra-rapide hors CAPTCHA** : Exécution complète en ~15 à 20 secondes.
-- **Diagnostic Cloudflare** : Attend jusqu'à 30 secondes qu'une vérification transitoire se termine, puis signale un blocage persistant.
-- **Arrière-plan sans perturbation** : En mode `--headless`, la fenêtre tourne sur le bureau virtuel 4 sous Linux (zéro fenêtre sur votre écran de travail).
-- **Alerte WhatsApp immédiate** : Dès qu'un créneau est visible, message WhatsApp envoyé avec le lien direct de réservation.
-
-Si la connexion affiche un reCAPTCHA, reCognizer tente de valider la case ou le puzzle d'images dans la session Playwright existante. Les libellés français des catégories prises en charge sont traduits pour le solveur. Installer les dépendances avec `pip install -r requirements.txt` avant de lancer le watcher. Les modèles de reconnaissance sont téléchargés au premier usage et tournent localement ; Hugging Face utilise `.model-cache/` et YOLO place son fichier de poids dans le dossier du projet. Aucune clé OpenRouter n'est nécessaire pour ce parcours. Un puzzle refusé est signalé comme `RECAPTCHA_SOLVE_FAILED` et ne compte pas comme une vérification réussie du calendrier. Un refus d'accès Cloudflare avant la connexion est signalé séparément comme `CLOUDFLARE_BLOCK` : le solveur reCAPTCHA ne peut pas agir sur cette page.
-
-### Ligne de commande :
-
-#### Vérification ponctuelle rapide :
+### Installation
 ```bash
-python main.py tls
-# ou
-python playwright_tls.py
-```
+# 1. Cloner et installer l'environnement
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+playwright install chromium
 
-#### Surveillance continue en arrière-plan :
-```bash
-python main.py tls --interval 15 --heartbeat 24 --headless
-# ou
-python playwright_tls.py --interval 15 --heartbeat 24 --headless
-```
-- `--interval 15` : Vérifie toutes les 15 minutes.
-- `--heartbeat 24` : Envoie un rapport WhatsApp de bon fonctionnement toutes les 6 heures (24 x 15min).
-- `--headless` : Exécution invisible en arrière-plan.
-
----
-
-## 🤖 3. Agents IA Browser-Use (LLM)
-
-Pour des tâches complexes nécessitant du raisonnement ou de la navigation adaptative via LLM (Gemini ou OpenRouter).
-
-### Commandes :
-
-#### Lancer avec un prompt existant :
-```bash
-python main.py agent tls.txt
-python main.py agent freework_sre.txt
-# ou
-python run_agent.py prompts/tls.txt
-```
-
-#### Lister tous les prompts disponibles :
-```bash
-python main.py list-prompts
-```
-
-#### Lancer avec une instruction directe en ligne de commande :
-```bash
-python main.py agent -t "Cherche les 3 dernières actualités sur l'IA et résume-les"
+# 2. Configurer les variables d'environnement (.env)
+cp .env.example .env
+# Renseigner vos clés si vous souhaitez les alertes WhatsApp ou l'agent LLM
 ```
 
 ---
 
-## 📲 4. Notification WhatsApp (CallMeBot)
+## ⚡ 3. Les Commandes Principales (CLI)
 
-Pour tester si vos identifiants WhatsApp fonctionnent :
+### A. Le Master Pipeline (Tout exécuter en 1 commande)
+Enchaîne en un seul passage l'intégralité de l'écosystème : Missions France, International ($ USD), Levées de fonds, Décideurs LinkedIn, Pitches Fondateurs et Détecteur de nouvelles plateformes.
 ```bash
-python main.py test-notify
-# ou
-python notify.py "Ceci est un test"
+python main.py master -q SRE DevOps --location ile-de-france --min-tjm 550 -p 1 --linkedin-posts 10
+```
+
+### B. Missions Internationales en Dollars ($ USD) (RemoteOK & WeWorkRemotely)
+Collecte des opportunités Full Remote mondiales rémunérées en dollars (0$ de coût LLM via API JSON et flux RSS officiels).
+```bash
+python main.py missions-intl -q devops sre cloud --min-tjm 400
+```
+
+### C. Posts LinkedIn & Décideurs (Session Persistante sans 2FA)
+Extrait les annonces publiées sous forme de posts par des fondateurs, CTOs ou recruteurs.
+```bash
+# Connexion initiale unique (enregistre la session dans profiles/linkedin) :
+python main.py login-linkedin
+
+# Collecte autonome sans mot de passe :
+python main.py linkedin-posts -k "freelance (DevOps OR SRE OR Cloud)" -n 25 --headless
+```
+
+### D. Cartographie des Sources & Détecteur Web Live (Radar de Marché)
+Maintient l'inventaire complet des 89+ sources du marché (P1, P2, P3) et sonde activement les moteurs de recherche pour découvrir de nouvelles plateformes.
+```bash
+# Affichage de la cartographie complète et de l'audit qualité :
+python main.py scout-sources
+
+# Lancement du scraper web live pour dénicher de nouveaux sites :
+python main.py scout-sources --search
+```
+
+### E. Intelligence B2B : Corrélation Levées ➔ Pitches Fondateurs
+Croise les startups ayant levé des fonds ce mois-ci avec la liste des fondateurs/CTOs et génère automatiquement des emails d'approche DevOps/SRE ciblés.
+```bash
+python main.py match-fundings --limit 30 --display 3
+```
+
+### F. Surveillance TLScontact Tunis
+
+Dans `.env`, renseignez `TLS_EMAIL`, `TLS_PASSWORD`, `WHATSAPP_PHONE` et
+`WHATSAPP_API_KEY` (ne partagez ni ce fichier ni `profiles/tls_storage_state.json`).
+Vérifiez d'abord le canal d'alerte avec `python main.py test-notify`, puis lancez :
+
+```bash
+python main.py tls --interval 15 --heartbeat 24
+```
+
+Le moniteur réutilise la session sauvegardée et renouvelle d'abord la session courte
+via le SSO. Si une reconnexion est nécessaire, il utilise les identifiants configurés
+et tente de résoudre un reCAPTCHA avec reCognizer ; les modèles peuvent nécessiter
+un téléchargement initial. La session n'est enregistrée qu'après retour sur le compte.
+Le navigateur reste visible par défaut ; `--headless` est facultatif.
+
+La résolution automatique et la disponibilité des créneaux ne sont pas garanties :
+TLScontact peut demander une validation humaine, un 2FA ou bloquer la connexion.
+Après trois échecs de CAPTCHA ou un refus de connexion, le moniteur s'arrête pour
+éviter les tentatives répétées. Dans ce cas, lancez `python main.py login-tls`,
+validez manuellement la connexion puis relancez le moniteur. Un refus CallMeBot
+`403` signifie que WhatsApp n'est pas opérationnel : vérifiez l'activation du bot,
+le numéro et la clé, puis retestez avant de compter sur les alertes.
+
+---
+
+## 🖥️ 4. Utilisation dans PyCharm / IntelliJ IDEA
+
+Le dossier `.idea/runConfigurations/` contient toutes les configurations d'exécution préconfigurées. Dans la barre d'outils en haut de votre IDE, choisissez simplement :
+
+| Configuration Run | Description |
+|---|---|
+| `🚀 FreelanceFlow - Master Pipeline (All in One)` | **La commande Maître** : exécute l'intégralité du pipeline en un seul clic |
+| `🌍 International - RemoteOK and WWR (USD)` | Collecte ciblée des contrats Full Remote mondiaux en $ USD |
+| `🎯 B2B Pitches - Match Fundings to Founders` | Génère les cold emails d'approche commerciale post-levée |
+| `🔭 Scout - Discover and Probe New Sources` | Cartographie des 89+ sources et détection live sur le web |
+| `Playwright All Sources - Scrape All` | Scraping consolidé de toutes les plateformes françaises |
+| `LinkedIn - Scrape Recent Posts and Leads` | Extraction des posts et décideurs avec session persistante |
+| `Funding - Scrape Tech Fundings` | Scraping Maddyness & FrenchWeb des financements récents |
+
+---
+
+## 💾 5. Base de Données Unique `freelanceflow.db`
+
+Toutes les données sont consolidées dans un fichier SQLite unique [data/freelanceflow.db](file:///home/ahmed/IdeaProjects/browser-use-demo/data/freelanceflow.db) :
+
+- `missions` : Opportunités France & Internationales consolidées et dédoublonnées.
+- `contacts` : Décideurs, fondateurs, CTOs et recruteurs avec coordonnées vérifiées.
+- `companies` : Entreprises qualifiées avec SIREN, domaine web et MX vérifiés.
+- `fundings` : Tours de table (Seed, Série A/B) avec montants et fonds d'investissement.
+- `outreach_pitches` : Propositions commerciales d'infrastructure cloud prêtes à l'envoi.
+- `discovered_sources` : Registre des 89+ plateformes certifiées et découvertes web live.
+
+---
+
+## 🧪 6. Tests Unitaires
+
+Le projet dispose d'une suite de **104 tests unitaires** couvrant l'ensemble des modules, scrapers, normalisations et persistance SQLite :
+
+```bash
+python -m unittest discover -s tests -v
+# Ran 104 tests in ~1.5s - OK (100% de réussite)
 ```
 
 ---
 
-## 🌐 5. Déploiement 24/7 sur une VM Linux (Sans écran)
+## 🤖 7. Développement de Nouveaux Connecteurs & Skill Antigravity
 
-Pour laisser tourner la surveillance sur un VPS / serveur distant (Ubuntu/Debian) sans écran physique :
+Pour ajouter une nouvelle source en parallèle via des sous-agents IA (0$ LLM, sessions persistantes et tests complets) :
+- Consulter le [Guide de Développement de Connecteurs](file:///home/ahmed/IdeaProjects/browser-use-demo/docs/guides/source_connector_development.md).
+- Utiliser le Skill Antigravity `source-connector-builder` : [.agents/skills/source-connector-builder/SKILL.md](file:///home/ahmed/IdeaProjects/browser-use-demo/.agents/skills/source-connector-builder/SKILL.md).
+- Scaffold rapide :
+  ```bash
+  python .agents/skills/source-connector-builder/scripts/scaffold_connector.py <source_name> <url> [--auth]
+  ```
 
-### Option A — Installation directe sur la VM (avec `.venv`)
-
-1. **Installer Python, Xvfb & Google Chrome sur la VM** :
-   ```bash
-   sudo apt update && sudo apt install -y python3 python3-venv python3-pip xvfb wget curl
-   wget https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
-   sudo dpkg -i google-chrome-stable_current_amd64.deb || sudo apt -f install -y
-   rm -f google-chrome-stable_current_amd64.deb
-   ```
-
-2. **Transférer le projet depuis votre PC vers la VM (sans copier le `.venv` local)** :
-   > ⚠️ Ne copiez jamais le dossier `.venv` d'une machine à une autre (les chemins absolus Python y sont codés en dur). Utilisez `rsync` pour copier le code, votre `.env` et le profil navigateur `tls_user_profile/` :
-   ```bash
-   rsync -avz --exclude '.venv' --exclude '__pycache__' --exclude '.git' \
-     /home/ahmed/IdeaProjects/browser-use-demo/ user@ip-vm:~/browser-use-demo/
-   ```
-
-3. **Créer l'environnement virtuel `.venv` et installer toutes les librairies sur la VM** :
-   ```bash
-   cd ~/browser-use-demo
-   python3 -m venv .venv
-   source .venv/bin/activate
-   pip install --upgrade pip
-   pip install -r requirements.txt
-   playwright install chromium
-   sudo .venv/bin/playwright install-deps chromium
-   ```
-   *(Alternative rapide : vous pouvez aussi lancer directement `./setup.sh` qui automatise ces étapes).*
-
-4. **Vérifier le fichier `.env`** :
-   ```bash
-   nano .env
-   # Vérifiez que TLS_EMAIL, TLS_PASSWORD, WHATSAPP_PHONE et WHATSAPP_API_KEY sont bien renseignés
-   ```
-
-5. **Tester que tout fonctionne (notification + 1 passage test)** :
-   ```bash
-   xvfb-run -a .venv/bin/python main.py test-notify
-   xvfb-run -a -s "-screen 0 1920x1080x24" .venv/bin/python main.py tls
-   ```
-
-6. **Lancer la surveillance 24/7 en tâche de fond** :
-   ```bash
-   cd ~/browser-use-demo
-   nohup xvfb-run -a -s "-screen 0 1920x1080x24" .venv/bin/python main.py tls --interval 15 --heartbeat 24 > agent.log 2>&1 &
-   ```
-   * **Suivre les logs en direct** : `tail -f ~/browser-use-demo/agent.log`
-   * **Vérifier si le processus tourne** : `ps aux | grep "main.py tls"`
-   * **Arrêter la surveillance** : `pkill -f "main.py tls"`
-
----
-
-### Option B — Déploiement via Docker (Tout-en-un)
-
-Le projet contient déjà un [`Dockerfile`](file:///home/ahmed/IdeaProjects/browser-use-demo/Dockerfile) incluant Python, Playwright, Google Chrome et Xvfb :
-
-```bash
-cd ~/browser-use-demo
-docker build -t tls-watcher .
-docker run -d --name tls-watcher \
-  --restart unless-stopped \
-  --env-file .env \
-  -v $(pwd)/tls_user_profile:/app/tls_user_profile \
-  -v $(pwd)/screenshots:/app/screenshots \
-  tls-watcher
-```
-* **Suivre les logs Docker** : `docker logs -f tls-watcher`
-* **Arrêter le conteneur** : `docker stop tls-watcher`

@@ -5,6 +5,7 @@ profil persistant, et gestion propre de l'arrière-plan sous Linux (Workspaces /
 """
 
 import asyncio
+import json
 import os
 import shutil
 import subprocess
@@ -26,8 +27,13 @@ class BrowserManager:
         self.playwright_instance = None
         self.pw_browser = None
 
-    async def start(self) -> tuple[BrowserContext, Page]:
-        """Démarre Chrome anti-détection et connecte Playwright via CDP."""
+    async def start(self, storage_state_path: Path | str | None = None) -> tuple[BrowserContext, Page]:
+        """Démarre Chrome et restaure éventuellement un snapshot Playwright.
+
+        ``browser-use`` travaille sur une copie temporaire du profil Chrome. Un
+        ``storage_state`` explicite est donc nécessaire pour conserver les
+        sessions rafraîchies entre deux exécutions indépendantes.
+        """
         # Nettoyage des verrous résiduels Chromium pour éviter les blocages après redémarrage ou plantage
         for lock_name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
             lock_path = self.user_data_dir / lock_name
@@ -87,7 +93,51 @@ class BrowserManager:
         # Connexion de Playwright via CDP
         self.playwright_instance = await async_playwright().start()
         self.pw_browser = await self.playwright_instance.chromium.connect_over_cdp(self.browser_session.cdp_url)
-        context = self.pw_browser.contexts[0] if self.pw_browser.contexts else await self.pw_browser.new_context()
+        default_context = self.pw_browser.contexts[0] if self.pw_browser.contexts else None
+        state_path = Path(storage_state_path).resolve() if storage_state_path else None
+
+        # Réutiliser le contexte CDP créé par browser-use. Créer un nouveau
+        # BrowserContext ici ouvre une seconde fenêtre Chrome en mode visible.
+        context = default_context or await self.pw_browser.new_context()
+
+        if state_path and state_path.is_file():
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            cookies = state.get("cookies", []) if isinstance(state, dict) else []
+            origins = state.get("origins", []) if isinstance(state, dict) else []
+            session_storage_by_origin = (
+                state.get("_sessionStorage", {}) if isinstance(state, dict) else {}
+            )
+
+            await context.clear_cookies()
+            if cookies:
+                await context.add_cookies(cookies)
+
+            # Playwright storage_state peut aussi contenir du localStorage.
+            # L'injecter avant chaque navigation restaure cet état sans créer
+            # un contexte/fenêtre supplémentaire.
+            local_storage_by_origin = {
+                origin.get("origin"): origin.get("localStorage", [])
+                for origin in origins
+                if isinstance(origin, dict) and origin.get("origin")
+            }
+            if local_storage_by_origin or session_storage_by_origin:
+                await context.add_init_script(
+                    script=f"""
+                    (() => {{
+                        const localValuesByOrigin = {json.dumps(local_storage_by_origin)};
+                        const sessionValuesByOrigin = {json.dumps(session_storage_by_origin)};
+                        for (const item of localValuesByOrigin[window.location.origin] || []) {{
+                            if (window.localStorage.getItem(item.name) === null)
+                                window.localStorage.setItem(item.name, item.value);
+                        }}
+                        for (const item of sessionValuesByOrigin[window.location.origin] || []) {{
+                            if (window.sessionStorage.getItem(item.name) === null)
+                                window.sessionStorage.setItem(item.name, item.value);
+                        }}
+                    }})();
+                    """
+                )
+
         page = context.pages[0] if context.pages else await context.new_page()
 
         return context, page

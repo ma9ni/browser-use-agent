@@ -1,0 +1,40 @@
+Objectif : trouver sur LinkedIn des POSTS (publications) récents proposant une mission freelance DevOps / SRE. PAS d'offres d'emploi : n'utilise jamais l'onglet "Emplois" / "Jobs".
+Sois rapide et concis : pensées courtes, une action utile par étape.
+
+ÉTAPE 1 - Ouvrir directement la recherche déjà filtrée (n'utilise PAS la barre de recherche ni les menus de filtres) :
+https://www.linkedin.com/search/results/content/?keywords=freelance%20DevOps%20SRE%20mission&sortBy=%5B%22date_posted%22%5D&datePosted=%5B%22past-week%22%5D
+(= filtre Posts + "Les plus récents" + "La semaine dernière").
+
+ÉTAPE 2 - Connexion (seulement si nécessaire) :
+- Si les résultats s'affichent, tu es connecté : passe à l'étape 3.
+- Si une page de connexion apparaît, connecte-toi avec <secret>linkedin_email</secret> / <secret>linkedin_password</secret>, puis rouvre l'URL de l'étape 1.
+- Si LinkedIn affiche une vérification (code email/SMS, CAPTCHA, 2FA, "Confirm another way"), arrête-toi immédiatement et dis-le. Ne clique sur aucune option de vérification.
+- Si un bandeau de cookies apparaît, ferme-le.
+
+ÉTAPE 3 - Attendre le chargement : si tu vois des cartes grises (skeleton), attends 3 secondes UNE fois, puis continue.
+
+ÉTAPE 4 - Lire les posts avec UNE action extract (extract_links: true) sur la page de résultats : pour chaque post, auteur, titre, date, texte complet, et tout lien /feed/update/ ou /posts/ présent.
+- N'utilise PAS evaluate / JavaScript (les sélecteurs LinkedIn ne renvoient rien).
+- Si moins de 6 posts sont lus, fais défiler UNE fois (2 pages) puis refais UN extract.
+- Si aucun lien direct n'est trouvé pour un post, mets l'URL de recherche de l'étape 1 avec "lien direct non récupéré".
+- Dès que tu as les infos, passe directement à l'étape 6 (done). N'ouvre pas de nouvel onglet.
+
+RÈGLES IMPORTANTES (erreurs déjà rencontrées) :
+- Ne clique JAMAIS sur le nom ou la photo d'un auteur : ça ouvre son profil, pas le post.
+- Ne clique PAS sur "Envoyer", "Partager", "J'aime", "Commenter" ni "Ignorer".
+- Ne fais pas go_back plusieurs fois de suite : en cas de doute, rouvre l'URL de l'étape 1.
+- Ne répète pas une action qui a déjà échoué ; maximum 2 essais pour récupérer les liens, puis conclus.
+- Ne contacte personne, ne publie rien, ne commente rien.
+
+ÉTAPE 5 - Analyse : garde uniquement les posts qui PROPOSENT une mission ou un poste DevOps / SRE / Cloud / Platform (recruteur, ESN, client final).
+Exclus les posts de freelances qui se proposent eux-mêmes ("je suis disponible", "à l'écoute du marché") et les posts sans rapport.
+Priorité : Île-de-France / Paris ou remote, freelance, TJM indiqué ≥ 500 €.
+
+ÉTAPE 6 - Termine avec done et, pour les 3 meilleurs posts :
+   - Auteur (nom + titre / entreprise)
+   - Date de publication (ex: "il y a 2 j")
+   - Résumé du besoin : poste, TJM ou salaire, localisation, télétravail, durée, démarrage
+   - Compétences / technologies (ex: Kubernetes, Terraform, AWS/GCP, CI/CD...)
+   - Moyen de contact (commentaire, DM, email...)
+   - Lien direct vers le post
+Mets "non précisé" pour toute information absente ; n'invente rien.
