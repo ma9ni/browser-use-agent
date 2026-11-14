@@ -13,7 +13,7 @@ import tempfile
 import time
 from pathlib import Path
 from urllib.parse import urlparse
-from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError, Page as PWPage
 
 from core.config import (
     TLS_TUNIS_URL,
@@ -297,10 +297,23 @@ class TLSContactWatcher:
         return latest_page, False
 
     async def authenticate_tls_page(self, context, page):
-        """Reconnecte une fois, puis exige une redirection effective vers le compte."""
+        """Reconnecte une fois, puis exige une redirection effective vers le compte.
+        
+        Gère à la fois le formulaire Keycloak (i2-auth) et le formulaire TLScontact direct (visas-fr).
+        """
         parsed = urlparse(page.url)
-        if parsed.scheme != "https" or parsed.hostname != "i2-auth.visas-fr.tlscontact.com":
-            raise TLSWatcherError("TLS_AUTH_FAILED", "Serveur d'authentification TLS inattendu.")
+        # Accepter à la fois Keycloak (i2-auth) et le formulaire TLScontact direct (visas-fr)
+        is_keycloak = parsed.scheme == "https" and parsed.hostname == "i2-auth.visas-fr.tlscontact.com"
+        is_tls_login = (
+            parsed.scheme == "https" 
+            and parsed.hostname == "visas-fr.tlscontact.com" 
+            and "/login" in parsed.path
+        )
+        if not (is_keycloak or is_tls_login):
+            raise TLSWatcherError(
+                "TLS_AUTH_FAILED", 
+                f"Serveur d'authentification TLS inattendu (URL: {page.url})."
+            )
         if not TLS_EMAIL or not TLS_PASSWORD:
             raise TLSWatcherError(
                 "TLS_SESSION_REQUIRED",
@@ -308,7 +321,8 @@ class TLSContactWatcher:
                 page.url,
             )
 
-        username = page.locator("#username, input[name='username'], input[type='email']").first
+        # Trouver les champs du formulaire (Keycloak ou TLScontact)
+        username = page.locator("#username, input[name='username'], input[type='email'], input[name='email']").first
         password = page.locator("#password, input[name='password'], input[type='password']").first
         if not await username.count() or not await password.count():
             raise TLSWatcherError(
@@ -316,8 +330,14 @@ class TLSContactWatcher:
                 "Formulaire TLS inattendu ou vérification supplémentaire requise ; utilisez `python main.py login-tls`.",
                 page.url,
             )
-        await username.fill(TLS_EMAIL)
-        await password.fill(TLS_PASSWORD)
+        
+        # Remplir seulement si vide (déjà rempli par auto_reconnect parfois)
+        if not await username.input_value() == TLS_EMAIL:
+            await username.fill(TLS_EMAIL)
+        if await password.input_value() == "":
+            await password.fill(TLS_PASSWORD)
+        
+        # Résoudre le reCAPTCHA s'il est présent et non coché
         recaptcha = page.locator("iframe[title*='reCAPTCHA'], iframe[src*='recaptcha']").first
         if await recaptcha.count():
             print("🧩 Résolution du reCAPTCHA avec reCognizer...")
@@ -331,9 +351,18 @@ class TLSContactWatcher:
                     page.url,
                 ) from exc
 
-        submit = page.locator("#kc-login, button[type='submit'], input[type='submit']").first
+        # Trouver le bouton de soumission (Keycloak OU TLScontact)
+        submit = page.locator(
+            "#kc-login, "
+            "button[type='submit'], "
+            "input[type='submit'], "
+            "button:has-text('Se connecter'), "
+            "button:has-text('SE CONNECTER'), "
+            "a:has-text('Se connecter')"
+        ).first
         if not await submit.count():
             raise TLSWatcherError("TLS_AUTH_FAILED", "Bouton de connexion TLS introuvable.", page.url)
+        print(f"🖱️  Clic sur le bouton de connexion...")
         await submit.click()
         account, reached = await self.wait_for_authenticated_page(context, page, timeout_sec=45, include_auth=False)
         if not reached:
@@ -380,8 +409,118 @@ class TLSContactWatcher:
             page.url,
         )
 
-    async def check_once(self, send_critical_whatsapp: bool | None = None) -> dict:
-        """Exécute une vérification unique du calendrier TLScontact avec diagnostic strict."""
+    async def auto_reconnect_with_recaptcha(self, context, page) -> PWPage:
+        """
+        Reconnexion complète autonome : efface la session courte expirée,
+        navigue vers le SSO, remplit le formulaire, résout le reCAPTCHA avec reCognizer,
+        et sauvegarde la nouvelle session.
+        
+        Cette méthode est appelée quand la session Keycloak LONGUE a expiré
+        (erreur TLS_SESSION_REQUIRED) pour rendre le monitoring 100% autonome.
+        """
+        print("🔄 [AUTO-RECONNECT] Session Keycloak expirée → Reconnexion autonome avec reCognizer...")
+        
+        if not TLS_EMAIL or not TLS_PASSWORD:
+            raise TLSWatcherError(
+                "TLS_SESSION_REQUIRED",
+                "Configurez TLS_EMAIL et TLS_PASSWORD pour la reconnexion automatique.",
+                page.url if page else "",
+            )
+
+        # 0. Si on est déjà sur une page avec reCAPTCHA, le résoudre d'abord
+        recaptcha_on_page = page.locator("iframe[title*='reCAPTCHA'], iframe[src*='recaptcha']").first
+        if await recaptcha_on_page.count() > 0:
+            print("🧩 reCAPTCHA détecté sur la page actuelle → Résolution immédiate avec reCognizer...")
+            try:
+                from core.recaptcha import solve_recaptcha
+                await solve_recaptcha(page)
+                await page.wait_for_timeout(3000)
+                print("✅ reCAPTCHA résolu !")
+            except Exception as exc:
+                print(f"❌ reCognizer a échoué: {type(exc).__name__}: {exc}")
+                # Continuer quand même - on va essayer de naviguer vers une page propre
+
+        # 1. Effacer les sessions courtes expirées mais garder les cookies Keycloak longs
+        print("🧹 Nettoyage des sessions courtes expirées...")
+        cookies = await context.cookies()
+        # Conserver les cookies Keycloak de longue durée (KEYCLOAK_SESSION, etc.)
+        short_session_cookies = {"tls_auth", "tls_id"}
+        preserved_cookies = [
+            cookie for cookie in cookies if cookie.get("name") not in short_session_cookies
+        ]
+        await context.clear_cookies()
+        if preserved_cookies:
+            await context.add_cookies(preserved_cookies)
+        print(f"🍪 {len(preserved_cookies)} cookies conservés, {len(cookies) - len(preserved_cookies)} sessions courtes effacées.")
+
+        # 2. Naviguer vers la page de login (nouvelle page pour éviter les blocages)
+        print("🌐 Navigation vers la page de login...")
+        await page.goto(
+            "https://visas-fr.tlscontact.com/fr-fr/login",
+            wait_until="domcontentloaded",
+            timeout=30000,
+        )
+        await page.wait_for_timeout(2000)
+
+        # 3. Vérifier si on est déjà reconnecté via Keycloak longue session
+        page, reached_account = await self.wait_for_authenticated_page(
+            context,
+            page,
+            timeout_sec=30,
+        )
+        if reached_account and any(marker in page.url for marker in AUTHENTICATED_URL_MARKERS):
+            print("✅ Reconnexion automatique réussie via session Keycloak longue !")
+            return page
+
+        # 4. Si on est sur la page d'auth Keycloak, remplir le formulaire + reCAPTCHA
+        if "auth" in page.url or "i2-auth" in page.url:
+            print("🔐 Formulaire d'authentification détecté → Remplissage automatique...")
+            page = await self.authenticate_tls_page(context, page)
+            return page
+
+        # 5. Si on n'est ni sur le compte ni sur l'auth, essayer de cliquer sur "Se connecter"
+        print("🖱️  Recherche du bouton 'Se connecter'...")
+        connect_btn = page.locator(
+            "a:has-text('SE CONNECTER'), button:has-text('SE CONNECTER'), "
+            "a:has-text('Se connecter'), button:has-text('Se connecter'), "
+            "a[href*='login'], button:has-text('Connect')"
+        ).first
+        
+        if await connect_btn.count() > 0:
+            await connect_btn.click()
+            await page.wait_for_timeout(3000)
+            
+            page, reached_auth = await self.wait_for_authenticated_page(
+                context,
+                page,
+                timeout_sec=30,
+            )
+            
+            if "auth" in page.url or "i2-auth" in page.url:
+                page = await self.authenticate_tls_page(context, page)
+                return page
+            if reached_account and any(marker in page.url for marker in AUTHENTICATED_URL_MARKERS):
+                print("✅ Reconnexion automatique réussie !")
+                return page
+
+        raise TLSWatcherError(
+            "TLS_AUTO_RECONNECT_FAILED",
+            f"Reconnexion automatique impossible (URL: {page.url}).",
+            page.url,
+        )
+
+    async def check_once(
+        self, 
+        send_critical_whatsapp: bool | None = None, 
+        auto_reconnect: bool = True
+    ) -> dict:
+        """Exécute une vérification unique du calendrier TLScontact avec diagnostic strict.
+        
+        Args:
+            send_critical_whatsapp: Envoyer une alerte WhatsApp en cas d'erreur critique.
+            auto_reconnect: Si True, tente la reconnexion automatique avec reCognizer 
+                           quand la session expire (pour le monitoring autonome).
+        """
         should_alert = self.alert_on_critical if send_critical_whatsapp is None else send_critical_whatsapp
 
         state_valid = tls_storage_state_is_valid(self.session_state_path)
@@ -418,8 +557,34 @@ class TLSContactWatcher:
             page.set_default_timeout(self.timeout_sec * 1000)
 
             if not state_valid or tls_short_session_needs_refresh(self.session_state_path):
-                page = await self.refresh_short_session(context, page)
-                await self.save_session_state(context)
+                try:
+                    page = await self.refresh_short_session(context, page)
+                    await self.save_session_state(context)
+                except TLSWatcherError as refresh_error:
+                    # Si le renouvellement silencieux échoue, tenter la reconnexion automatique
+                    if auto_reconnect and refresh_error.error_type in (
+                        "TLS_SESSION_REFRESH_ERROR",
+                        "TLS_SESSION_REQUIRED",
+                        "TLS_AUTH_FAILED",
+                        "TLS_HUMAN_CHALLENGE_REQUIRED",  # reCAPTCHA bloque → reconnexion auto avec reCognizer
+                    ):
+                        print(f"⚠️  Renouvellement silencieux échoué ({refresh_error.error_type}) → Tentative de reconnexion automatique...")
+                        try:
+                            page = await self.auto_reconnect_with_recaptcha(context, page)
+                            await self.save_session_state(context)
+                            print("✅ Reconnexion automatique réussie ! Reprise du monitoring...")
+                        except TLSWatcherError as auto_error:
+                            if auto_error.error_type == "TLS_SESSION_REQUIRED":
+                                # Pas de credentials configurés → arrêt
+                                raise
+                            # Reconnexion automatique échouée → on lève l'erreur
+                            raise TLSWatcherError(
+                                "TLS_AUTO_RECONNECT_FAILED",
+                                f"Reconnexion automatique échouée après échec du renouvellement silencieux: {auto_error.message}",
+                                page.url if page else "",
+                            ) from auto_error
+                    else:
+                        raise
 
             # 1. Navigation directe vers le centre de Tunis
             print("🌐 [1/6] Navigation vers la page TLScontact Tunis...")
@@ -690,6 +855,7 @@ class TLSContactWatcher:
         consecutive_errors = 0
         consecutive_missing_dossier = 0
         consecutive_challenges = 0
+        consecutive_session_failures = 0
         last_error_details = ""
         window_start = datetime.datetime.now()
         interval_seconds = interval_minutes * 60
@@ -703,7 +869,8 @@ class TLSContactWatcher:
 
                 start_t = time.time()
                 # En mode boucle, on gère l'alerte WhatsApp ci-dessous pour éviter le spam
-                res = asyncio.run(self.check_once(send_critical_whatsapp=False))
+                # auto_reconnect=True permet la reconnexion automatique avec reCognizer
+                res = asyncio.run(self.check_once(send_critical_whatsapp=False, auto_reconnect=True))
                 elapsed = time.time() - start_t
 
                 if res["success"]:
@@ -717,6 +884,7 @@ class TLSContactWatcher:
                     consecutive_errors = 0
                     consecutive_missing_dossier = 0
                     consecutive_challenges = 0
+                    consecutive_session_failures = 0
                     print(f">>> [OK] Exécution #{total_runs} terminée en {elapsed:.1f}s.")
                 else:
                     window_errors += 1
@@ -754,15 +922,32 @@ class TLSContactWatcher:
                     else:
                         consecutive_missing_dossier = 0
 
-                        if error_type in ("TLS_SESSION_REQUIRED", "TLS_AUTH_FAILED"):
-                            print("🛑 [SESSION TLS] Reconnexion manuelle requise ; arrêt du monitoring.")
-                            notify_critical_error(
-                                title="Session TLScontact à renouveler",
-                                error_details=last_error_details,
-                                current_url=res.get("url", ""),
-                                action_required="Lancez `python main.py login-tls`, validez la connexion, puis redémarrez le watcher.",
-                            )
-                            sys.exit(3)
+                        # La reconnexion automatique est gérée par check_once(auto_reconnect=True)
+                        # Si elle échoue toujours, on alerte et on continue (pas sys.exit immédiat)
+                        if error_type in ("TLS_SESSION_REQUIRED", "TLS_AUTH_FAILED", "TLS_AUTO_RECONNECT_FAILED"):
+                            consecutive_session_failures += 1
+                            if consecutive_session_failures == 1:
+                                print(f"⚠️ [SESSION TLS] Échec de reconnexion automatique ({error_type}) → Alerte WhatsApp...")
+                                notify_critical_error(
+                                    title="Reconnexion TLScontact automatique en cours",
+                                    error_details=last_error_details,
+                                    current_url=res.get("url", ""),
+                                    action_required=(
+                                        "Le robot tente de se reconnecter automatiquement avec reCognizer. "
+                                        "Si cela échoue à répétition, lancez `python main.py login-tls` manuellement."
+                                    ),
+                                )
+                            if consecutive_session_failures >= 5:
+                                print("🛑 [SESSION TLS] Cinq échecs de reconnexion consécutifs ; arrêt pour éviter la surcharge.")
+                                notify_critical_error(
+                                    title="Surveillance TLScontact arrêtée (échecs reconnexion)",
+                                    error_details=last_error_details,
+                                    current_url=res.get("url", ""),
+                                    action_required="Lancez `python main.py login-tls` puis redémarrez le watcher.",
+                                )
+                                sys.exit(3)
+                        else:
+                            consecutive_session_failures = 0
 
                         if error_type == "TLS_HUMAN_CHALLENGE_REQUIRED":
                             consecutive_challenges += 1
