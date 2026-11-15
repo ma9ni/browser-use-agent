@@ -121,40 +121,55 @@ def send_heartbeat_report(
     next_run: datetime.datetime,
     last_error: str = "",
     consecutive_errors: int = 0,
+    error_reasons: dict[str, int] | None = None,
 ) -> bool:
-    """Envoie un rapport Heartbeat récapitulatif périodique fidèle à l'état réel."""
+    """Envoie un rapport Heartbeat récapitulatif périodique détaillé.
+    
+    Args:
+        error_reasons: Dictionnaire {type_erreur: comptage} pour le détail des échecs.
+    """
     duration_hours = (datetime.datetime.now() - start_time).total_seconds() / 3600.0
 
     if success_count == 0 and error_count > 0:
-        header_status = "🚨 ALERTE : Échec de toutes les vérifications sur la période !"
-        availability_line = "• Disponibilité : INCONNUE (le calendrier n'a pas pu être atteint)"
+        header_status = "🚨 Échec de toutes les vérifications sur la période"
+        availability_line = "• Créneaux : INCONNUS (calendrier non atteint)"
     elif error_count > 0:
-        header_status = f"⚠️ Surveillance dégradée ({error_count} incident(s) sur {window_runs})"
-        availability_line = f"• Disponibilité : Aucun créneau sur les {success_count} passage(s) réussi(s)"
+        header_status = f"⚠️ Surveillance partielle ({error_count} échec(s) sur {window_runs})"
+        availability_line = f"• Créneaux : Aucun sur les {success_count} passage(s) réussi(s)"
     else:
-        header_status = "✅ Surveillance 100% nominale (0$ LLM, autonome)"
-        availability_line = "• Disponibilité : Aucun créneau ouvert (calendrier bien inspecté)"
+        header_status = "✅ Surveillance 100% nominale"
+        availability_line = "• Créneaux : Aucun ouvert (calendrier inspecté)"
 
-    status = "100% Nominal" if error_count == 0 else f"{error_count} incident(s)"
+    status = "100% Nominal" if error_count == 0 else f"{error_count} échec(s)"
     if consecutive_errors > 0:
         status += f" ({consecutive_errors} en cours)"
 
     lines = [
-        f"🤖 [Heartbeat - {agent_name}]",
+        f"🤖 [Résumé - {agent_name}]",
         header_status,
         "",
-        f"📊 Bilan des {window_runs} dernières vérifications (~{duration_hours:.1f}h) :",
-        f"• Exécutions réussies : {success_count}/{window_runs}",
+        f"📊 Bilan des {window_runs} vérifications (~{duration_hours:.1f}h) :",
+        f"• Réussites : {success_count}/{window_runs}",
         f"• État : {status}",
         availability_line,
     ]
-    if last_error and error_count > 0:
-        lines.append(f"• Dernière anomalie : {last_error[:180]}")
+
+    # Détail des raisons d'échec si disponibles
+    if error_reasons and error_reasons:
+        reasons_summary = ", ".join(
+            f"{reason}: {count}" for reason, count in sorted(error_reasons.items(), key=lambda x: -x[1])
+        )
+        lines.append(f"• Échecs : {reasons_summary}")
+    elif error_count > 0:
+        lines.append(f"• Échecs : {error_count} erreur(s)")
+        if last_error:
+            lines.append(f"• Dernière : {last_error[:150]}")
+
     lines.extend([
-        f"🕒 Prochaine vérification : {next_run.strftime('%H:%M')}",
         "",
+        f"🕒 Prochain résumé : {next_run.strftime('%H:%M')}",
         "Veille continue active.",
     ])
 
-    print("\n📲 Envoi du rapport périodique Heartbeat WhatsApp...")
+    print("\n📲 Envoi du résumé périodique WhatsApp...")
     return send_whatsapp("\n".join(lines))

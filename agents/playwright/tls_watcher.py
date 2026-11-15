@@ -28,7 +28,6 @@ from core.browser import BrowserManager
 from core.notifier import (
     notify_slot_detected,
     notify_critical_error,
-    notify_recovery,
     send_heartbeat_report,
 )
 
@@ -1196,18 +1195,28 @@ class TLSContactWatcher:
         heartbeat_frequency: int = 24,
         max_consecutive_error_alerts: int = 3,
     ):
-        """Lance la boucle de surveillance continue avec alertes d'anomalies et rapports Heartbeat."""
+        """Lance la boucle de surveillance continue.
+        
+        SEULEMENT 2 types de notifications WhatsApp :
+        1. 🚨 Créneau disponible (immédiat, critique)
+        2. 📊 Résumé périodique Heartbeat (toutes les N itérations)
+        
+        Toutes les autres erreurs (Cloudflare, reCAPTCHA, session) sont silencieuses
+        et rapportées uniquement dans le Heartbeat périodique.
+        """
         total_runs = 0
         window_runs = 0
         window_success = 0
         window_errors = 0
         consecutive_errors = 0
         consecutive_missing_dossier = 0
-        consecutive_challenges = 0
         consecutive_session_failures = 0
         last_error_details = ""
         window_start = datetime.datetime.now()
         interval_seconds = interval_minutes * 60
+
+        # Comptage détaillé des raisons d'échec pour le Heartbeat
+        error_reasons: dict[str, int] = {}
 
         try:
             while True:
@@ -1217,22 +1226,13 @@ class TLSContactWatcher:
                 print(f"\n>>> [{now_str}] 🚀 Lancement de la vérification #{total_runs} (fenêtre: {window_runs}/{heartbeat_frequency})...")
 
                 start_t = time.time()
-                # En mode boucle, on gère l'alerte WhatsApp ci-dessous pour éviter le spam
-                # auto_reconnect=True permet la reconnexion automatique avec reCognizer
                 res = asyncio.run(self.check_once(send_critical_whatsapp=False, auto_reconnect=True))
                 elapsed = time.time() - start_t
 
                 if res["success"]:
-                    if consecutive_errors >= max_consecutive_error_alerts:
-                        notify_recovery(
-                            agent_name="Playwright TLS Watcher",
-                            previous_errors=consecutive_errors,
-                            details=res.get("dossier_info", ""),
-                        )
                     window_success += 1
                     consecutive_errors = 0
                     consecutive_missing_dossier = 0
-                    consecutive_challenges = 0
                     consecutive_session_failures = 0
                     print(f">>> [OK] Exécution #{total_runs} terminée en {elapsed:.1f}s.")
                 else:
@@ -1240,9 +1240,14 @@ class TLSContactWatcher:
                     consecutive_errors += 1
                     last_error_details = res.get("details", "Erreur inconnue")
                     error_type = res.get("error_type") or "ERROR"
+                    
+                    # Compter la raison d'échec pour le Heartbeat
+                    reason_key = error_type
+                    error_reasons[reason_key] = error_reasons.get(reason_key, 0) + 1
+                    
                     print(f">>> [ATTENTION] Exécution #{total_runs} en échec ({error_type}) en {elapsed:.1f}s : {last_error_details}")
 
-                    # Cas 1 : Dossier supprimé ou introuvable -> Alerte immédiate dès le 1er constat !
+                    # SEUL le dossier supprimé déclenche une alerte WhatsApp immédiate
                     if error_type in ("DOSSIER_SUPPRIME", "DOSSIER_INTROUVABLE"):
                         consecutive_missing_dossier += 1
                         if consecutive_missing_dossier == 1:
@@ -1271,76 +1276,18 @@ class TLSContactWatcher:
                     else:
                         consecutive_missing_dossier = 0
 
-                        # La reconnexion automatique est gérée par check_once(auto_reconnect=True)
-                        # Si elle échoue toujours, on alerte et on continue (pas sys.exit immédiat)
-                        if error_type in ("TLS_SESSION_REQUIRED", "TLS_AUTH_FAILED", "TLS_AUTO_RECONNECT_FAILED"):
-                            consecutive_session_failures += 1
-                            if consecutive_session_failures == 1:
-                                print(f"⚠️ [SESSION TLS] Échec de reconnexion automatique ({error_type}) → Alerte WhatsApp...")
-                                notify_critical_error(
-                                    title="Reconnexion TLScontact automatique en cours",
-                                    error_details=last_error_details,
-                                    current_url=res.get("url", ""),
-                                    action_required=(
-                                        "Le robot tente de se reconnecter automatiquement avec reCognizer. "
-                                        "Si cela échoue à répétition, lancez `python main.py login-tls` manuellement."
-                                    ),
-                                )
-                            if consecutive_session_failures >= 5:
-                                print("🛑 [SESSION TLS] Cinq échecs de reconnexion consécutifs ; arrêt pour éviter la surcharge.")
-                                notify_critical_error(
-                                    title="Surveillance TLScontact arrêtée (échecs reconnexion)",
-                                    error_details=last_error_details,
-                                    current_url=res.get("url", ""),
-                                    action_required="Lancez `python main.py login-tls` puis redémarrez le watcher.",
-                                )
-                                sys.exit(3)
-                        else:
-                            consecutive_session_failures = 0
+                    # Gestion des échecs de session (silencieux, arrêt après 5 échecs)
+                    if error_type in ("TLS_SESSION_REQUIRED", "TLS_AUTH_FAILED", "TLS_AUTO_RECONNECT_FAILED"):
+                        consecutive_session_failures += 1
+                        if consecutive_session_failures >= 5:
+                            print("🛑 [SESSION TLS] Cinq échecs de reconnexion consécutifs ; arrêt pour éviter la surcharge.")
+                            sys.exit(3)
+                    else:
+                        consecutive_session_failures = 0
 
-                        # reCAPTCHA retry épuisé : on attend simplement le prochain cycle
-                        if error_type == "TLS_RECAPTCHA_RETRY_EXHAUSTED":
-                            print("⏳ [RECAPTCHA] reCognizer a échoué 3 fois → On attend le prochain cycle de monitoring...")
-                            # On reset les compteurs d'erreurs pour ne pas déclencher d'alertes inutiles
-                            consecutive_session_failures = 0
-                            consecutive_challenges = 0
-                        # reCAPTCHA bloquant sans retry (cas ancien)
-                        elif error_type == "TLS_HUMAN_CHALLENGE_REQUIRED":
-                            consecutive_challenges += 1
-                            if consecutive_challenges == 1:
-                                notify_critical_error(
-                                    title="Vérification TLScontact requise",
-                                    error_details=last_error_details,
-                                    current_url=res.get("url", ""),
-                                    action_required="Vérifiez le CAPTCHA ou la connexion avec `python main.py login-tls` ; nouvelle tentative au prochain passage.",
-                                )
-                            if consecutive_challenges >= 3:
-                                print("🛑 [SESSION TLS] Trois vérifications impossibles ; arrêt pour éviter les tentatives répétées.")
-                                notify_critical_error(
-                                    title="Surveillance TLScontact arrêtée",
-                                    error_details=last_error_details,
-                                    current_url=res.get("url", ""),
-                                    action_required="Lancez `python main.py login-tls` puis redémarrez le watcher.",
-                                )
-                                sys.exit(3)
-                        else:
-                            consecutive_challenges = 0
-
-                        # Cas 2 : Échecs techniques consécutifs (ex: 3 fois de suite, puis tous les 12 passages)
-                        if consecutive_errors == max_consecutive_error_alerts or (
-                            consecutive_errors > max_consecutive_error_alerts
-                            and (consecutive_errors - max_consecutive_error_alerts) % 12 == 0
-                        ):
-                            print(f"📲 [ALERTE ANOMALIE] {consecutive_errors} échecs consécutifs -> Envoi alerte WhatsApp...")
-                            notify_critical_error(
-                                title=f"{consecutive_errors} échecs consécutifs sur TLS Watcher",
-                                error_details=last_error_details,
-                                current_url=res.get("url", ""),
-                                action_required=(
-                                    "Vérifiez la session navigateur (Cloudflare / reCAPTCHA / identifiants) "
-                                    "ou les captures dans screenshots/."
-                                ),
-                            )
+                    # reCAPTCHA retry épuisé : on attend simplement le prochain cycle (silencieux)
+                    if error_type == "TLS_RECAPTCHA_RETRY_EXHAUSTED":
+                        print("⏳ [RECAPTCHA] reCognizer a échoué 3 fois → On attend le prochain cycle...")
 
                 next_run = datetime.datetime.now() + datetime.timedelta(seconds=interval_seconds)
 
@@ -1354,11 +1301,13 @@ class TLSContactWatcher:
                         next_run=next_run,
                         last_error=last_error_details,
                         consecutive_errors=consecutive_errors,
+                        error_reasons=dict(error_reasons),
                     )
                     window_runs = 0
                     window_success = 0
                     window_errors = 0
                     window_start = datetime.datetime.now()
+                    error_reasons.clear()
 
                 print(f"⏳ Prochaine vérification à : {next_run.strftime('%H:%M:%S')} (dans {interval_minutes} min)")
                 time.sleep(interval_seconds)
