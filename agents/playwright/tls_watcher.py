@@ -8,6 +8,7 @@ import asyncio
 import datetime
 import json
 import os
+import random
 import sys
 import tempfile
 import time
@@ -191,8 +192,12 @@ class TLSContactWatcher:
                 return "Page bloquée par la vérification anti-bot Cloudflare (Verify you are human)."
         return None
 
-    async def wait_for_cloudflare(self, page, timeout_sec: int = 30) -> None:
-        """Laisse une vérification transitoire se terminer avant de signaler le blocage."""
+    async def wait_for_cloudflare(self, page, timeout_sec: int = 60) -> None:
+        """Laisse une vérification transitoire se terminer avant de signaler le blocage.
+        
+        Supporte Cloudflare v3 (widget invisible) qui ne bloque pas la page
+        mais ajoute un délai. Timeout augmenté à 60s par défaut.
+        """
         block = await self.detect_anti_bot_block(page)
         if not block:
             return
@@ -201,6 +206,7 @@ class TLSContactWatcher:
 
         print(f"⏳ Vérification Cloudflare en cours (attente maximale : {timeout_sec}s)...")
         deadline = time.monotonic() + timeout_sec
+        reload_tried = False
         while time.monotonic() < deadline:
             await page.wait_for_timeout(2000)
             block = await self.detect_anti_bot_block(page)
@@ -209,6 +215,29 @@ class TLSContactWatcher:
                 return
             if block.startswith("Accès refusé"):
                 break
+            # Si on approche de la limite et que le widget invisible (v3) persiste,
+            # tenter un reload pour forcer la régénération du token
+            if not reload_tried and (deadline - time.monotonic()) < 10:
+                print("🔄 Cloudflare persiste → Rafraîchissement de la page...")
+                try:
+                    await page.reload(wait_until="domcontentloaded", timeout=15000)
+                    await page.wait_for_timeout(3000)
+                    reload_tried = True
+                    # Reset deadline après reload
+                    deadline = time.monotonic() + 20
+                except Exception:
+                    pass
+        # Si le widget invisible (v3) est toujours présent mais ne bloque pas,
+            # on continue quand même — le token CF peut être valide même si le badge est visible
+        body_text_lower = ""
+        try:
+            body_text_lower = (await page.locator("body").inner_text(timeout=2000)).lower()
+        except Exception:
+            pass
+        # Si c'est juste le widget v3 ("verify you are human" badge), on continue
+        if "verify you are human" in body_text_lower and "just a moment" not in body_text_lower:
+            print("⚠️  Widget Cloudflare v3 détecté mais non bloquant → Continuation...")
+            return
         raise TLSWatcherError("CLOUDFLARE_BLOCK", block, page.url)
 
     async def detect_missing_dossier(self, page) -> str | None:
@@ -300,6 +329,9 @@ class TLSContactWatcher:
         """
         Tente de résoudre le reCAPTCHA avec reCognizer, avec rafraîchissement de page entre chaque retry.
         
+        Après chaque reload, le formulaire Keycloak est re-rempli car la page est reset.
+        Gère les RuntimeError de reCognizer (labels non supportés) sans crash.
+        
         Args:
             page: La page Playwright actuelle.
             max_retries: Nombre maximum de tentatives (défaut: 3).
@@ -315,24 +347,63 @@ class TLSContactWatcher:
                 await solve_recaptcha(page)
                 print(f"✅ reCAPTCHA résolu avec succès (tentative {attempt}) !")
                 return True
+            except RuntimeError as exc:
+                # Labels non supportés par reCognizer ("borne d'incendie", "parcmètres", etc.)
+                print(f"❌ reCognizer RuntimeError (tentative {attempt}): {exc}")
+                if attempt < max_retries:
+                    print(f"🔄 Rafraîchissement de la page pour obtenir un nouveau reCAPTCHA...")
+                    await self._reload_and_refill_keycloak(page)
+                else:
+                    raise
             except Exception as exc:
                 print(f"❌ reCognizer a échoué (tentative {attempt}): {type(exc).__name__}: {exc}")
                 if attempt < max_retries:
                     print(f"🔄 Rafraîchissement de la page pour obtenir un nouveau reCAPTCHA...")
                     try:
-                        await page.reload(wait_until="domcontentloaded", timeout=30000)
-                        await page.wait_for_timeout(3000)
-                        # Vérifier que le reCAPTCHA est bien présent après le reload
-                        recaptcha = page.locator("iframe[title*='reCAPTCHA'], iframe[src*='recaptcha']").first
-                        if await recaptcha.count() == 0:
-                            print("⚠️  reCAPTCHA non trouvé après rafraîchissement, on arrête les retries.")
-                            return False
+                        await self._reload_and_refill_keycloak(page)
                     except Exception as reload_exc:
                         print(f"⚠️  Échec du rafraîchissement de page: {reload_exc}")
-                        # Continuer quand même avec la page actuelle
+                        if attempt == max_retries - 1:
+                            return False
+                else:
+                    return False
         
         print(f"❌ reCognizer n'a pas pu résoudre le reCAPTCHA après {max_retries} tentatives.")
         return False
+
+    async def _reload_and_refill_keycloak(self, page) -> None:
+        """
+        Rafraîchit la page Keycloak et re-remplit les identifiants.
+        Après un reload, le formulaire est reset donc il faut re-remplir.
+        """
+        await page.reload(wait_until="domcontentloaded", timeout=30000)
+        await page.wait_for_timeout(3000)
+        
+        # Re-remplir les identifiants Keycloak après le reload
+        if TLS_EMAIL and TLS_PASSWORD:
+            try:
+                username = page.locator("#username, input[name='username'], input[type='email']").first
+                password = page.locator("#password, input[name='password'], input[type='password']").first
+                if await username.count() > 0:
+                    await username.fill(TLS_EMAIL)
+                if await password.count() > 0:
+                    await password.fill(TLS_PASSWORD)
+                print("🔐 Identifiants re-remplis après rafraîchissement.")
+            except Exception as e:
+                print(f"⚠️  Impossible de re-remplir les identifiants: {e}")
+        
+        # Vérifier que le reCAPTCHA est bien présent après le reload
+        recaptcha = page.locator("iframe[title*='reCAPTCHA'], iframe[src*='recaptcha']").first
+        if await recaptcha.count() == 0:
+            print("⚠️  reCAPTCHA non trouvé après rafraîchissement, attente...")
+            await page.wait_for_timeout(5000)
+            recaptcha = page.locator("iframe[title*='reCAPTCHA'], iframe[src*='recaptcha']").first
+            if await recaptcha.count() == 0:
+                raise TLSWatcherError(
+                    "TLS_RECAPTCHA_RETRY_EXHAUSTED",
+                    "reCAPTCHA non trouvé après rafraîchissement de la page.",
+                    page.url,
+                )
 
     async def authenticate_tls_page(self, context, page):
         """Reconnecte une fois, puis exige une redirection effective vers le compte.
@@ -483,7 +554,12 @@ class TLSContactWatcher:
         await context.clear_cookies()
         print("🍪 Tous les cookies ont été effacés pour une reconnexion propre.")
 
-        # 2. Naviguer vers la page du centre TLScontact (flux normal)
+        # 2. Délai aléatoire pour paraître plus humain avant la navigation
+        human_delay = random.uniform(2.0, 5.0)
+        print(f"⏳ Délai aléatoire ({human_delay:.1f}s) avant navigation...")
+        await page.wait_for_timeout(int(human_delay * 1000))
+
+        # 3. Naviguer vers la page du centre TLScontact (flux normal)
         print("🌐 Navigation vers la page du centre TLScontact...")
         await page.goto(
             TLS_TUNIS_URL,
@@ -492,10 +568,10 @@ class TLSContactWatcher:
         )
         await page.wait_for_timeout(2000)
 
-        # 3. Attendre que Cloudflare passe (comme dans check_once)
+        # 4. Attendre que Cloudflare passe (comme dans check_once)
         await self.wait_for_cloudflare(page)
 
-        # 4. Gérer les cookies (comme dans check_once)
+        # 5. Gérer les cookies (comme dans check_once)
         await self.handle_cookies(page)
 
         # 5. Cliquer sur "Prendre rendez-vous" (mêmes sélecteurs que check_once)
@@ -622,6 +698,135 @@ class TLSContactWatcher:
             f"Screenshot sauvegardé: {error_screenshot_path.name}",
             page.url,
         )
+
+    async def get_calendar_month_name(self, page: PWPage) -> str:
+        """Détecte et extrait le nom du mois et de l'année affichés sur le calendrier."""
+        try:
+            name = await page.evaluate(
+                """() => {
+                    const monthNames = [
+                        "janvier", "février", "mars", "avril", "mai", "juin",
+                        "juillet", "août", "septembre", "octobre", "novembre", "décembre",
+                        "january", "february", "march", "april", "may", "june",
+                        "july", "august", "september", "october", "november", "december"
+                    ];
+                    // Sélecteurs standards de titres de calendriers (FullCalendar, Angular Material, etc.)
+                    const selectors = [
+                        ".fc-toolbar-title",
+                        ".mat-calendar-period-button",
+                        ".mat-calendar-period-button span",
+                        "[class*='calendar-period']",
+                        "[class*='month-title']",
+                        "[class*='calendar-title']",
+                        "[class*='month-header']",
+                        "[class*='calendar-header']",
+                        "[class*='current-month']",
+                        ".fc-header-toolbar h2",
+                        ".calendar-title"
+                    ];
+                    for (const sel of selectors) {
+                        const el = document.querySelector(sel);
+                        if (el && el.offsetParent !== null) {
+                            const t = (el.innerText || "").trim();
+                            if (t) return t;
+                        }
+                    }
+                    // Recherche dans les éléments visibles contenant un mois
+                    const candidates = Array.from(document.querySelectorAll("h1, h2, h3, h4, h5, button, span, strong, div"));
+                    for (const el of candidates) {
+                        if (el.children.length > 2) continue;
+                        const t = (el.innerText || "").trim();
+                        if (t.length > 35) continue;
+                        const lower = t.toLowerCase();
+                        for (const m of monthNames) {
+                            if (lower.includes(m)) {
+                                return t;
+                            }
+                        }
+                    }
+                    return "";
+                }"""
+            )
+            return (name or "").strip()
+        except Exception:
+            return ""
+
+    async def click_calendar_next_month(self, page: PWPage) -> bool:
+        """Tente de cliquer sur le bouton 'Mois suivant' du calendrier avec détection multi-sélecteurs."""
+        candidate_selectors = [
+            "button.mat-calendar-next-button",
+            "button.fc-next-button",
+            "button[aria-label*='Next' i]",
+            "button[aria-label*='Suivant' i]",
+            "button[aria-label*='next' i]",
+            "button[aria-label*='suivant' i]",
+            ".mat-calendar-next-button",
+            ".fc-next-button",
+            "button.next-month",
+            "button.btn-next",
+            "[data-testid*='next-month']",
+            "[data-testid*='calendar-next']",
+            "button:has(svg.fa-chevron-right)",
+            "button:has(svg[data-icon='chevron-right'])",
+            "button:has(svg[data-icon='angle-right'])",
+            "button:has(i.fa-chevron-right)",
+            "button:has-text('›')",
+            "button:has-text('»')",
+            "button:has-text('>')",
+            ".p-datepicker-next",
+            "[aria-label='Next month']",
+            "[aria-label='Mois suivant']",
+        ]
+
+        # 1. Tenter avec les sélecteurs Playwright
+        for sel in candidate_selectors:
+            try:
+                btn = page.locator(sel).first
+                if await btn.count() > 0 and await btn.is_visible(timeout=500):
+                    if await btn.is_enabled():
+                        await btn.scroll_into_view_if_needed()
+                        await btn.click()
+                        return True
+                    else:
+                        print("   ℹ️ Bouton 'Mois suivant' visible mais désactivé (fin de la plage de réservation disponible).")
+                        return False
+            except Exception:
+                continue
+
+        # 2. Fallback JavaScript pour chercher tout bouton/lien interactif de navigation
+        try:
+            clicked = await page.evaluate(
+                """() => {
+                    const btns = Array.from(document.querySelectorAll("button, [role='button'], a"));
+                    for (const b of btns) {
+                        if (b.offsetParent === null) continue;
+                        const aria = (b.getAttribute('aria-label') || '').toLowerCase();
+                        const title = (b.getAttribute('title') || '').toLowerCase();
+                        const cls = (b.className || '').toString().toLowerCase();
+                        const txt = (b.innerText || '').trim();
+                        if (aria.includes('next') || aria.includes('suivant') ||
+                            title.includes('next') || title.includes('suivant') ||
+                            cls.includes('next-button') || cls.includes('fc-next') ||
+                            cls.includes('next-month') ||
+                            txt === '>' || txt === '›' || txt === '»') {
+                            if (b.disabled || b.getAttribute('aria-disabled') === 'true') {
+                                return 'disabled';
+                            }
+                            b.click();
+                            return 'clicked';
+                        }
+                    }
+                    return 'not_found';
+                }"""
+            )
+            if clicked == "clicked":
+                return True
+            elif clicked == "disabled":
+                print("   ℹ️ Bouton 'Mois suivant' désactivé via JS (fin de plage).")
+                return False
+            return False
+        except Exception:
+            return False
 
     async def check_once(
         self, 
@@ -866,32 +1071,60 @@ class TLSContactWatcher:
 
             available_slots_found = False
             detected_slots = []
+            checked_months = []
 
             for month_idx in range(self.months_to_check):
                 await page.wait_for_timeout(1000)
 
-                slot_buttons = page.locator("button.appointment-slot, button.slot-available, button.btn-slot:not([disabled]), .slot:not(.disabled)")
+                # Extraction et affichage du mois en cours
+                month_name = await self.get_calendar_month_name(page)
+                display_month = month_name if month_name else f"Mois {month_idx + 1}"
+                checked_months.append(display_month)
+                print(f"📅 [Mois {month_idx + 1}/{self.months_to_check}] Inspection : {display_month}...")
+
+                slot_buttons = page.locator(
+                    "button.appointment-slot, button.slot-available, button.btn-slot:not([disabled]), .slot:not(.disabled), [data-available='true']"
+                )
                 count_slots = await slot_buttons.count()
+                month_slots = []
 
                 for i in range(count_slots):
                     slot = slot_buttons.nth(i)
                     if not await slot.is_visible() or not await slot.is_enabled():
                         continue
                     available_slots_found = True
-                    if len(detected_slots) < 5:
-                        txt = await slot.inner_text()
-                        if txt.strip():
-                            detected_slots.append(txt.strip())
+                    txt = await slot.inner_text()
+                    txt_clean = txt.strip()
+                    if txt_clean:
+                        month_slots.append(txt_clean)
+                        if len(detected_slots) < 5:
+                            detected_slots.append(f"{display_month}: {txt_clean}")
+
+                if month_slots:
+                    print(f"   🎉 {len(month_slots)} créneau(x) trouvé(s) pour {display_month} : {', '.join(month_slots[:3])}")
+                else:
+                    print(f"   ℹ️ Aucun créneau disponible pour {display_month}.")
 
                 if month_idx < self.months_to_check - 1:
-                    next_btn = page.locator("button.fc-next-button, button[aria-label='Next month'], button:has-text('>'), .next-month").first
-                    if await next_btn.is_visible(timeout=1500):
-                        await next_btn.click()
-                        await page.wait_for_timeout(1200)
+                    print(f"   🖱️ Navigation vers le mois suivant ({month_idx + 2}/{self.months_to_check})...")
+                    old_month = month_name
+                    clicked = await self.click_calendar_next_month(page)
+                    if clicked:
+                        print("   ➡️ Clic 'Mois suivant' effectué avec succès.")
+                        # Attente dynamique du rafraîchissement du calendrier
+                        for _ in range(8):
+                            await page.wait_for_timeout(300)
+                            new_month = await self.get_calendar_month_name(page)
+                            if new_month and new_month != old_month:
+                                break
+                    else:
+                        print("   ⚠️ Bouton 'Mois suivant' non détecté ou inactif (fin de navigation du calendrier).")
+                        break
 
             result["success"] = True
             result["slots_found"] = available_slots_found
             result["slots_list"] = detected_slots
+            result["months_checked"] = checked_months
 
             if available_slots_found:
                 slots_text = ", ".join(detected_slots) if detected_slots else "Créneaux visibles"
@@ -907,7 +1140,8 @@ class TLSContactWatcher:
                 print("📲 Envoi immédiat de l'alerte WhatsApp...")
                 notify_slot_detected(center_name="Tunis", slots_text=slots_text, booking_url=page.url)
             else:
-                result["details"] = "Aucun créneau disponible actuellement (calendrier vérifié)."
+                months_summary = ", ".join(checked_months) if checked_months else f"{self.months_to_check} mois"
+                result["details"] = f"Aucun créneau disponible actuellement ({months_summary} vérifiés)."
                 print(f"ℹ️  {result['details']}")
 
             await self.save_session_state(context)

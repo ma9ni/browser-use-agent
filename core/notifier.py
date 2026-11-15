@@ -10,14 +10,14 @@ import requests
 from core.config import WHATSAPP_PHONE, WHATSAPP_API_KEY
 
 
-def send_whatsapp(message: str, max_retries: int = 2) -> bool:
+def send_whatsapp(message: str, max_retries: int = 4) -> bool:
     """
-    Envoie un message WhatsApp via l'API CallMeBot avec retry en cas d'erreur temporaire.
+    Envoie un message WhatsApp via l'API CallMeBot avec retry et backoff exponentiel.
     Retourne True en cas de succès, False sinon.
     
     Args:
         message: Le message à envoyer.
-        max_retries: Nombre maximum de retries en cas d'erreur 403 ou timeout (défaut: 2).
+        max_retries: Nombre maximum de retries en cas d'erreur temporaire (défaut: 4).
     """
     if not WHATSAPP_PHONE or not WHATSAPP_API_KEY:
         print("[!] WHATSAPP_PHONE ou WHATSAPP_API_KEY non configuré dans .env")
@@ -34,28 +34,36 @@ def send_whatsapp(message: str, max_retries: int = 2) -> bool:
             if response.status_code == 200:
                 print("✅ CallMeBot a répondu HTTP 200 ; message envoyé avec succès.")
                 return True
-            if response.status_code == 403:
+            # 403 (rate limit) et 503 (service unavailable) sont temporaires → retry avec backoff
+            if response.status_code in (403, 503):
                 if attempt < max_retries:
+                    wait_time = min(2 ** attempt, 10)  # 2s, 4s, 8s, max 10s
+                    print(f"⚠️ CallMeBot : HTTP {response.status_code} (tentative {attempt}/{max_retries}) → Retry dans {wait_time}s...")
                     import time
-                    print(f"⚠️ CallMeBot : refus HTTP 403 (tentative {attempt}/{max_retries}) → Retry dans 2 secondes...")
-                    time.sleep(2)
+                    time.sleep(wait_time)
                     continue
                 else:
-                    print(f"❌ CallMeBot : refus HTTP 403 après {max_retries} tentatives. Vérifiez votre abonnement CallMeBot.")
+                    print(f"❌ CallMeBot : HTTP {response.status_code} après {max_retries} tentatives. Vérifiez votre abonnement.")
                     return False
             else:
                 print(f"⚠️ CallMeBot : réponse HTTP {response.status_code}, notification non confirmée.")
                 return False
         except requests.Timeout:
             if attempt < max_retries:
-                print(f"⏳ Délai CallMeBot dépassé (tentative {attempt}/{max_retries}) → Retry...")
+                wait_time = min(2 ** attempt, 10)
+                print(f"⏳ Délai CallMeBot dépassé (tentative {attempt}/{max_retries}) → Retry dans {wait_time}s...")
+                import time
+                time.sleep(wait_time)
                 continue
             else:
                 print("❌ Délai CallMeBot dépassé après plusieurs tentatives ; vérifiez votre connexion.")
                 return False
         except requests.RequestException as e:
             if attempt < max_retries:
-                print(f"⚠️ Erreur réseau CallMeBot (tentative {attempt}/{max_retries}) → Retry...")
+                wait_time = min(2 ** attempt, 10)
+                print(f"⚠️ Erreur réseau CallMeBot (tentative {attempt}/{max_retries}) → Retry dans {wait_time}s...")
+                import time
+                time.sleep(wait_time)
                 continue
             else:
                 print(f"❌ Erreur réseau lors de l'envoi WhatsApp : {e}")
