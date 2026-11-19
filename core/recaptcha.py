@@ -23,6 +23,7 @@ _FRENCH_LABELS = {
     "cheminees": "chimney",
     "passages pietons": "crosswalk",
     "passages pour pietons": "crosswalk",
+    "borne d'incendie": "fire hydrant",
     "bornes incendie": "fire hydrant",
     "bouches d'incendie": "fire hydrant",
     "motos": "motorcycle",
@@ -34,6 +35,7 @@ _FRENCH_LABELS = {
     "taxis": "taxi",
     "feux de circulation": "traffic light",
     "feux tricolores": "traffic light",
+    "tracteurs": "tractor",
 }
 
 _MODELS_LOCK = threading.Lock()
@@ -122,15 +124,48 @@ async def solve_recaptcha(page) -> str:
 
     class GridChallenger(AsyncChallenger):
         async def detect_tiles(self, prompt: str, area_captcha: bool) -> bool:
+            import time
             frame = self.page.frame_locator("iframe[src*='bframe']")
             tiles = frame.locator(".rc-imageselect-tile")
-            grid_image = await frame.locator("#rc-imageselect-target").screenshot()
+            target = frame.locator("#rc-imageselect-target")
+
+            # Log détaillé du prompt pour le debugging
+            english_label = _english_challenge_label(prompt)
+            mapped = english_label != prompt
+            print(f"🧩 [DEBUG] Prompt reCAPTCHA: '{prompt}' → Label anglais: '{english_label}' (mappe: {mapped})")
+
+            # Étape 1 : Attendre que le widget CAPTCHA soit visible et stable
+            await target.wait_for(state="visible", timeout=10000)
+            time.sleep(2)  # Attendre que le widget soit stable avant screenshot
+
+            # Étape 2 : Compter les tiles AVANT le screenshot pour valider la grille
+            tile_count = await tiles.count()
+            print(f"🧩 [DEBUG] Grille détectée: {tile_count} tile(s) (3x3=9 ou 4x4=16 attendu)")
+            if tile_count not in (9, 16):
+                raise RuntimeError(
+                    f"Grille invalide : {tile_count} tile(s) détecté(s) (attendu 9 ou 16). "
+                    "Le CAPTCHA n'est probablement pas chargé correctement."
+                )
+
+            # Étape 3 : Screenshot avec retry pour gérer "Element not attached to DOM"
+            grid_image = None
+            for screenshot_attempt in range(3):
+                try:
+                    grid_image = await target.screenshot()
+                    break
+                except Exception as exc:
+                    if "not attached to the DOM" in str(exc).lower():
+                        if screenshot_attempt < 2:
+                            print(f"🧩 [DEBUG] Element non attaché au DOM (tentative {screenshot_attempt + 1}/3), retry...")
+                            await self.page.wait_for_timeout(1000)
+                            continue
+                    raise
+
             # Ultralytics/Torch doit aussi effectuer sa première inférence sur le
             # thread principal, sinon AutoBackend recrée le modèle sur "meta".
             response, _ = self.detector.detect(
                 prompt, grid_image, area_captcha=area_captcha
             )
-            tile_count = await tiles.count()
             if len(response) != tile_count:
                 raise RuntimeError(
                     f"reCognizer a identifié {len(response)} cases pour une grille de {tile_count}."

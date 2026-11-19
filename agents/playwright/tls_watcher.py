@@ -324,21 +324,25 @@ class TLSContactWatcher:
 
         return latest_page, False
 
-    async def solve_recaptcha_with_retry(self, page, max_retries: int = 3) -> bool:
+    async def solve_recaptcha_with_retry(self, page, max_retries: int = 5) -> bool:
         """
         Tente de résoudre le reCAPTCHA avec reCognizer, avec rafraîchissement de page entre chaque retry.
         
         Après chaque reload, le formulaire Keycloak est re-rempli car la page est reset.
         Gère les RuntimeError de reCognizer (labels non supportés) sans crash.
+        Logs détaillés pour le debugging : labels, grilles, types d'erreur.
         
         Args:
             page: La page Playwright actuelle.
-            max_retries: Nombre maximum de tentatives (défaut: 3).
+            max_retries: Nombre maximum de tentatives (défaut: 5).
         
         Returns:
             True si le reCAPTCHA a été résolu avec succès, False si toutes les tentatives ont échoué.
         """
         from core.recaptcha import solve_recaptcha
+        
+        # Collecte des erreurs pour le résumé final
+        failed_attempts = []
         
         for attempt in range(1, max_retries + 1):
             print(f"🧩 [Tentative {attempt}/{max_retries}] Résolution du reCAPTCHA avec reCognizer...")
@@ -347,7 +351,21 @@ class TLSContactWatcher:
                 print(f"✅ reCAPTCHA résolu avec succès (tentative {attempt}) !")
                 return True
             except RuntimeError as exc:
-                # Labels non supportés par reCognizer ("borne d'incendie", "parcmètres", etc.)
+                error_msg = str(exc)
+                # Extraction du label du prompt si présent dans l'erreur
+                label = ""
+                if "not yet scheduled" in error_msg:
+                    import re
+                    match = re.search(r"label\s+(\S+)", error_msg)
+                    if match:
+                        label = f" [label: {match.group(1)}]"
+                elif "Images amount" in error_msg:
+                    match = re.search(r"Is:\s*(\d+)", error_msg)
+                    if match:
+                        label = f" [grid_size: {match.group(1)}]"
+                
+                error_summary = f"RuntimeError{label}: {error_msg[:100]}"
+                failed_attempts.append(error_summary)
                 print(f"❌ reCognizer RuntimeError (tentative {attempt}): {exc}")
                 if attempt < max_retries:
                     print(f"🔄 Rafraîchissement de la page pour obtenir un nouveau reCAPTCHA...")
@@ -355,6 +373,8 @@ class TLSContactWatcher:
                 else:
                     raise
             except Exception as exc:
+                error_summary = f"{type(exc).__name__}: {str(exc)[:100]}"
+                failed_attempts.append(error_summary)
                 print(f"❌ reCognizer a échoué (tentative {attempt}): {type(exc).__name__}: {exc}")
                 if attempt < max_retries:
                     print(f"🔄 Rafraîchissement de la page pour obtenir un nouveau reCAPTCHA...")
@@ -367,7 +387,13 @@ class TLSContactWatcher:
                 else:
                     return False
         
+        # Résumé détaillé des échecs pour le debugging
+        print(f"\n{'='*60}")
         print(f"❌ reCognizer n'a pas pu résoudre le reCAPTCHA après {max_retries} tentatives.")
+        print(f"📊 Résumé des échecs :")
+        for i, summary in enumerate(failed_attempts, 1):
+            print(f"   [{i}] {summary}")
+        print(f"{'='*60}\n")
         return False
 
     async def _reload_and_refill_keycloak(self, page) -> None:
@@ -449,7 +475,7 @@ class TLSContactWatcher:
         # Résoudre le reCAPTCHA avec retry si présent
         recaptcha = page.locator("iframe[title*='reCAPTCHA'], iframe[src*='recaptcha']").first
         if await recaptcha.count():
-            solved = await self.solve_recaptcha_with_retry(page, max_retries=3)
+            solved = await self.solve_recaptcha_with_retry(page, max_retries=5)
             if not solved:
                 raise TLSWatcherError(
                     "TLS_RECAPTCHA_RETRY_EXHAUSTED",
@@ -541,7 +567,7 @@ class TLSContactWatcher:
         recaptcha_on_page = page.locator("iframe[title*='reCAPTCHA'], iframe[src*='recaptcha']").first
         if await recaptcha_on_page.count() > 0:
             print("🧩 reCAPTCHA détecté sur la page actuelle → Résolution avec retry...")
-            solved = await self.solve_recaptcha_with_retry(page, max_retries=3)
+            solved = await self.solve_recaptcha_with_retry(page, max_retries=5)
             if solved:
                 await page.wait_for_timeout(3000)
                 print("✅ reCAPTCHA résolu !")
@@ -664,7 +690,7 @@ class TLSContactWatcher:
             # Résoudre le reCAPTCHA si présent
             recaptcha = page.locator("iframe[title*='reCAPTCHA'], iframe[src*='recaptcha']").first
             if await recaptcha.count():
-                solved = await self.solve_recaptcha_with_retry(page, max_retries=3)
+                solved = await self.solve_recaptcha_with_retry(page, max_retries=5)
                 if not solved:
                     raise TLSWatcherError(
                         "TLS_RECAPTCHA_RETRY_EXHAUSTED",
