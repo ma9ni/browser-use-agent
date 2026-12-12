@@ -93,7 +93,7 @@ class TestTLSAlerts(unittest.TestCase):
         with patch.object(notifier, "send_whatsapp", return_value=False) as send:
             self.assertFalse(notifier.send_heartbeat_report("TLS", 2, 0, 2, now, now, "erreur", 2))
         message = send.call_args.args[0]
-        self.assertIn("INCONNUE", message)
+        self.assertIn("INCONNUS", message)
         self.assertIn("erreur", message)
         self.assertNotIn("Aucun créneau ouvert", message)
 

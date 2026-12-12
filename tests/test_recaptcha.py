@@ -54,8 +54,53 @@ class CloudflareDetectionTests(unittest.IsolatedAsyncioTestCase):
             await watcher.wait_for_cloudflare(page)
         page.wait_for_timeout.assert_not_awaited()
 
+    async def test_persistent_challenge_is_not_reloaded(self):
+        watcher = TLSContactWatcher()
+        watcher.detect_anti_bot_block = AsyncMock(return_value="Verify you are human")
+        page = SimpleNamespace(
+            url="https://example.test",
+            wait_for_timeout=AsyncMock(),
+            reload=AsyncMock(),
+        )
+        with self.assertRaises(TLSWatcherError):
+            await watcher.wait_for_cloudflare(page, timeout_sec=0)
+        page.reload.assert_not_awaited()
+
 
 class TLSSessionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_tunis_tab_is_selected_before_dossier_detection(self):
+        watcher = TLSContactWatcher()
+        tunis_tab = SimpleNamespace(
+            count=AsyncMock(return_value=1),
+            inner_text=AsyncMock(return_value="Tunis"),
+            click=AsyncMock(),
+        )
+        page = SimpleNamespace(
+            locator=Mock(return_value=SimpleNamespace(first=tunis_tab)),
+            wait_for_timeout=AsyncMock(),
+            evaluate=AsyncMock(),
+        )
+
+        self.assertTrue(await watcher.select_tunis_tab(page))
+
+        tunis_tab.click.assert_awaited_once()
+        page.wait_for_timeout.assert_awaited_once_with(1500)
+        page.evaluate.assert_not_awaited()
+
+    async def test_missing_tunis_tab_keeps_legacy_single_center_flow(self):
+        watcher = TLSContactWatcher()
+        no_tab = SimpleNamespace(count=AsyncMock(return_value=0))
+        page = SimpleNamespace(
+            locator=Mock(return_value=SimpleNamespace(first=no_tab)),
+            evaluate=AsyncMock(return_value=False),
+            wait_for_timeout=AsyncMock(),
+        )
+
+        self.assertFalse(await watcher.select_tunis_tab(page))
+
+        page.evaluate.assert_awaited_once()
+        page.wait_for_timeout.assert_not_awaited()
+
     def test_short_tls_session_refreshes_before_expiry(self):
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "tls.json"
@@ -131,7 +176,7 @@ class TLSSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["success"])
         self.assertEqual(result["error_type"], "TLS_SESSION_REQUIRED")
 
-    async def test_login_solves_challenge_and_waits_for_authenticated_account(self):
+    async def test_login_requires_manual_validation_for_recaptcha(self):
         watcher = TLSContactWatcher()
         username = SimpleNamespace(fill=AsyncMock(), count=AsyncMock(return_value=1))
         password = SimpleNamespace(fill=AsyncMock(), count=AsyncMock(return_value=1))
@@ -139,17 +184,16 @@ class TLSSessionTests(unittest.IsolatedAsyncioTestCase):
         submit = SimpleNamespace(click=AsyncMock(), count=AsyncMock(return_value=1))
         page = SimpleNamespace(url="https://i2-auth.visas-fr.tlscontact.com/auth/login")
         page.locator = Mock(side_effect=[SimpleNamespace(first=x) for x in (username, password, captcha, submit)])
-        account = SimpleNamespace(url="https://visas-fr.tlscontact.com/personal/fr/tnTUN2fr/travel-groups")
-        watcher.wait_for_authenticated_page = AsyncMock(return_value=(account, True))
         with patch("agents.playwright.tls_watcher.TLS_EMAIL", "email"), \
              patch("agents.playwright.tls_watcher.TLS_PASSWORD", "password"), \
              patch("core.recaptcha.solve_recaptcha", new_callable=AsyncMock) as solve:
-            self.assertIs(await watcher.authenticate_tls_page(SimpleNamespace(), page), account)
-        username.fill.assert_awaited_once_with("email")
-        password.fill.assert_awaited_once_with("password")
-        solve.assert_awaited_once_with(page)
-        submit.click.assert_awaited_once()
-        self.assertFalse(watcher.wait_for_authenticated_page.await_args.kwargs["include_auth"])
+            with self.assertRaises(TLSWatcherError) as error:
+                await watcher.authenticate_tls_page(SimpleNamespace(), page)
+        self.assertEqual(error.exception.error_type, "TLS_HUMAN_CHALLENGE_REQUIRED")
+        username.fill.assert_not_awaited()
+        password.fill.assert_not_awaited()
+        solve.assert_not_awaited()
+        submit.click.assert_not_awaited()
 
     async def test_login_does_not_send_credentials_to_untrusted_host(self):
         watcher = TLSContactWatcher()
@@ -214,10 +258,12 @@ class TLSSessionTests(unittest.IsolatedAsyncioTestCase):
             page = SimpleNamespace(url="https://i2-auth.visas-fr.tlscontact.com/auth", set_default_timeout=Mock(), screenshot=AsyncMock())
             manager = SimpleNamespace(start=AsyncMock(return_value=(SimpleNamespace(), page)), stop=AsyncMock())
             watcher.refresh_short_session = AsyncMock(side_effect=TLSWatcherError("TLS_AUTH_FAILED", "refusé"))
+            watcher.auto_reconnect_with_recaptcha = AsyncMock()
             with patch("agents.playwright.tls_watcher.BrowserManager", return_value=manager):
                 result = await watcher.check_once()
             self.assertEqual(result["error_type"], "TLS_AUTH_FAILED")
             self.assertEqual(path.read_text(encoding="utf-8"), original)
+            watcher.auto_reconnect_with_recaptcha.assert_not_awaited()
 
     async def test_session_snapshot_is_private_and_contains_storage(self):
         with TemporaryDirectory() as tmp:
@@ -242,17 +288,48 @@ class TLSMonitoringTests(unittest.TestCase):
                 watcher.start_monitoring(interval_minutes=15)
         self.assertEqual(stopped.exception.code, 0)
         self.assertEqual(watcher.check_once.await_count, 2)
-        notify.assert_called_once()
+        notify.assert_not_called()
 
-    def test_login_refusal_stops_without_repeated_submissions(self):
+    def test_login_refusals_do_not_stop_monitoring(self):
         watcher = TLSContactWatcher()
-        watcher.check_once = AsyncMock(return_value={"success": False, "error_type": "TLS_AUTH_FAILED", "details": "refusé"})
-        with patch("agents.playwright.tls_watcher.notify_critical_error"), \
-             patch("agents.playwright.tls_watcher.time.sleep") as sleep:
+        watcher.check_once = AsyncMock(side_effect=[
+            *[{"success": False, "error_type": "TLS_AUTH_FAILED", "details": "refusé"} for _ in range(5)],
+            {"success": True},
+        ])
+        with patch("agents.playwright.tls_watcher.notify_critical_error") as notify, \
+             patch("agents.playwright.tls_watcher.time.sleep", side_effect=[None] * 5 + [KeyboardInterrupt]) as sleep:
             with self.assertRaises(SystemExit) as stopped:
                 watcher.start_monitoring(interval_minutes=15)
-        self.assertEqual(stopped.exception.code, 3)
-        sleep.assert_not_called()
+        self.assertEqual(stopped.exception.code, 0)
+        self.assertEqual(watcher.check_once.await_count, 6)
+        self.assertEqual(sleep.call_count, 6)
+        notify.assert_not_called()
+
+    def test_missing_dossier_sends_one_notification(self):
+        watcher = TLSContactWatcher()
+        watcher.check_once = AsyncMock(side_effect=[
+            {"success": False, "error_type": "DOSSIER_SUPPRIME", "details": "Dossier Latifa introuvable"},
+            {"success": True},
+        ])
+        with patch("agents.playwright.tls_watcher.notify_critical_error") as notify, \
+             patch("agents.playwright.tls_watcher.time.sleep", side_effect=[None, KeyboardInterrupt]):
+            with self.assertRaises(SystemExit) as stopped:
+                watcher.start_monitoring(interval_minutes=15)
+        self.assertEqual(stopped.exception.code, 0)
+        notify.assert_called_once()
+        self.assertIn("DOSSIER", notify.call_args.kwargs["title"])
+
+    def test_heartbeat_is_sent_at_end_of_window(self):
+        watcher = TLSContactWatcher()
+        watcher.check_once = AsyncMock(return_value={"success": True, "slots_found": False})
+        with patch("agents.playwright.tls_watcher.send_heartbeat_report") as heartbeat, \
+             patch("agents.playwright.tls_watcher.notify_critical_error") as notify, \
+             patch("agents.playwright.tls_watcher.time.sleep", side_effect=KeyboardInterrupt):
+            with self.assertRaises(SystemExit) as stopped:
+                watcher.start_monitoring(interval_minutes=15, heartbeat_frequency=1)
+        self.assertEqual(stopped.exception.code, 0)
+        heartbeat.assert_called_once()
+        notify.assert_not_called()
 
 
 if __name__ == "__main__":

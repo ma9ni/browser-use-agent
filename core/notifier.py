@@ -34,8 +34,11 @@ def send_whatsapp(message: str, max_retries: int = 4) -> bool:
             if response.status_code == 200:
                 print("✅ CallMeBot a répondu HTTP 200 ; message envoyé avec succès.")
                 return True
-            # 403 (rate limit) et 503 (service unavailable) sont temporaires → retry avec backoff
-            if response.status_code in (403, 503):
+            if response.status_code == 403:
+                print("❌ CallMeBot : HTTP 403 (accès refusé). Vérifiez la configuration ou le quota.")
+                return False
+            # Service unavailable is temporary → retry with backoff.
+            if response.status_code == 503:
                 if attempt < max_retries:
                     wait_time = min(2 ** attempt, 10)  # 2s, 4s, 8s, max 10s
                     print(f"⚠️ CallMeBot : HTTP {response.status_code} (tentative {attempt}/{max_retries}) → Retry dans {wait_time}s...")
@@ -58,7 +61,7 @@ def send_whatsapp(message: str, max_retries: int = 4) -> bool:
             else:
                 print("❌ Délai CallMeBot dépassé après plusieurs tentatives ; vérifiez votre connexion.")
                 return False
-        except requests.RequestException as e:
+        except requests.RequestException:
             if attempt < max_retries:
                 wait_time = min(2 ** attempt, 10)
                 print(f"⚠️ Erreur réseau CallMeBot (tentative {attempt}/{max_retries}) → Retry dans {wait_time}s...")
@@ -66,23 +69,57 @@ def send_whatsapp(message: str, max_retries: int = 4) -> bool:
                 time.sleep(wait_time)
                 continue
             else:
-                print(f"❌ Erreur réseau lors de l'envoi WhatsApp : {e}")
+                print("❌ Erreur réseau lors de l'envoi WhatsApp ; détails masqués pour protéger les identifiants.")
                 return False
-        except Exception as e:
-            print(f"❌ Erreur inattendue lors de l'envoi WhatsApp : {e}")
+        except Exception:
+            print("❌ Erreur inattendue lors de l'envoi WhatsApp ; détails masqués pour protéger les identifiants.")
             return False
     
     return False
 
 
-def notify_slot_detected(center_name: str, slots_text: str, booking_url: str) -> bool:
-    """Alerte immédiate en cas d'ouverture de créneau."""
-    alert_msg = (
-        f"🚨 CRÉNEAU DISPONIBLE TLScontact {center_name} !\n\n"
-        f"📅 Créneaux ouverts : {slots_text}\n"
-        f"🔗 Lien direct : {booking_url}\n\n"
-        f"⚡ Connectez-vous immédiatement pour finaliser la réservation !"
-    )
+def notify_slot_detected(center_name: str, slots_text: str, booking_url: str, alert_type: str = "🚨 CRÉNEAU DISPONIBLE") -> bool:
+    """Alerte immédiate en cas d'ouverture de créneau ou d'anomalie détectée.
+    
+    Args:
+        center_name: Nom du centre TLScontact.
+        slots_text: Description des créneaux ou éléments détectés.
+        booking_url: URL de réservation.
+        alert_type: Type d'alerte (créneau confirmé ou vérification manuelle).
+    """
+    # Construire le message avec tous les détails
+    lines = [
+        f"{alert_type} TLScontact {center_name} !",
+        "",
+        f"📅 Éléments détectés :",
+    ]
+    
+    # Ajouter chaque élément détecté sur une ligne séparée pour plus de clarté
+    if "," in slots_text:
+        for slot in slots_text.split(","):
+            slot_clean = slot.strip()
+            if slot_clean:
+                lines.append(f"  • {slot_clean}")
+    else:
+        lines.append(f"  • {slots_text}")
+    
+    lines.extend([
+        "",
+        f"🔗 Lien direct : {booking_url}",
+        "",
+    ])
+    
+    # Message d'action différent selon le type d'alerte
+    if "vérification" in alert_type.lower() or "manuelle" in alert_type.lower():
+        lines.extend([
+            "⚠️ Action requise : Connectez-vous immédiatement sur TLScontact",
+            "pour vérifier manuellement si des créneaux sont disponibles.",
+            "Le script a détecté un changement ou un élément suspect.",
+        ])
+    else:
+        lines.append("⚡ Connectez-vous immédiatement pour finaliser la réservation !")
+    
+    alert_msg = "\n".join(lines)
     return send_whatsapp(alert_msg)
 
 
