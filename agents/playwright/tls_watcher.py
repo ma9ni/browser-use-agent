@@ -6,12 +6,15 @@ des créneaux de rendez-vous TLScontact pour le centre de Tunis.
 
 import asyncio
 import datetime
+import hashlib
 import json
 import os
 import random
+import re
 import sys
 import tempfile
 import time
+import unicodedata
 from pathlib import Path
 from urllib.parse import urlparse
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError, Page as PWPage
@@ -34,6 +37,118 @@ from core.notifier import (
 
 TLS_STORAGE_STATE_PATH = PROFILES_DIR / "tls_storage_state.json"
 AUTHENTICATED_URL_MARKERS = ("travel-groups", "services", "appointment-booking")
+CALENDAR_ALERTS_DIR = SCREENSHOTS_DIR / "calendar_alerts"
+CALENDAR_ROOT_SELECTOR = (
+    ".calendar-container, .appointment-calendar, [class*='calendar'], "
+    "[id*='calendar'], [role='grid'], table"
+)
+
+
+def _normalize_status_text(text: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", str(text or "").lower())
+    without_accents = "".join(char for char in decomposed if not unicodedata.combining(char))
+    without_apostrophes = without_accents.replace("'", " ").replace("’", " ")
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9]+", " ", without_apostrophes)).strip()
+
+
+NO_SLOT_MARKERS = tuple(
+    _normalize_status_text(marker)
+    for marker in (
+        "Nous n'avons actuellement plus de créneaux de rendez-vous disponibles",
+        "Aucun créneau n'est disponible pour le moment",
+        "Aucun créneau n'est disponible",
+        "Aucun créneau disponible",
+        "No appointment slots available",
+        "No appointment slots are available",
+        "No appointments available",
+        "No slots available",
+        "Currently no appointments available",
+    )
+)
+
+
+def _contains_no_slot_message(*texts: str) -> bool:
+    normalized_text = _normalize_status_text(" ".join(text or "" for text in texts))
+    return any(marker in normalized_text for marker in NO_SLOT_MARKERS)
+
+
+def _calendar_text_patterns(text: str) -> tuple[list[str], list[str]]:
+    date_patterns = re.findall(
+        r"\b\d{1,2}[./-]\d{1,2}(?:[./-]\d{2,4})?\b|"
+        r"\b\d{1,2}\s+(?:janvier|février|fevrier|mars|avril|mai|juin|juillet|"
+        r"août|aout|septembre|octobre|novembre|décembre|decembre|jan|feb|mar|"
+        r"apr|may|jun|jul|aug|sep|oct|nov|dec)(?:\s+\d{4})?\b",
+        text or "",
+        flags=re.IGNORECASE,
+    )
+    time_patterns = re.findall(r"\b(?:[01]?\d|2[0-3])[:h][0-5]\d\b", text or "", flags=re.IGNORECASE)
+    return list(dict.fromkeys(date_patterns)), list(dict.fromkeys(time_patterns))
+
+
+def _confirmed_calendar_slots(controls: list[dict]) -> list[str]:
+    confirmed = []
+    semantic_slot_classes = {
+        "slot",
+        "appointment-slot",
+        "slot-available",
+        "btn-slot",
+        "available-slot",
+        "time-slot",
+    }
+    for control in controls or []:
+        if not control.get("visible") or control.get("disabled") or not control.get("interactive"):
+            continue
+        class_tokens = {
+            token.replace("_", "-").lower()
+            for token in str(control.get("class_name") or "").split()
+        }
+        data_available = str(control.get("data_available") or "").strip().lower() in {"true", "1", "yes"}
+        accessible_label = _normalize_status_text(control.get("aria_label", ""))
+        aria_confirms_slot = "available" in accessible_label and (
+            "slot" in accessible_label or "appointment" in accessible_label
+        )
+        label = str(control.get("text") or control.get("aria_label") or control.get("title") or "").strip()
+        _, time_patterns = _calendar_text_patterns(label)
+        tag_name = str(control.get("tag_name") or "").lower()
+        role = str(control.get("role") or "").lower()
+        active_time_control = bool(time_patterns) and (
+            tag_name in {"button", "a"} or role == "button"
+        )
+        if not (
+            class_tokens.intersection(semantic_slot_classes)
+            or data_available
+            or aria_confirms_slot
+            or active_time_control
+        ):
+            continue
+        confirmed.append(label or "Créneau activé")
+    return list(dict.fromkeys(confirmed))
+
+
+def _generic_calendar_candidates(controls: list[dict]) -> list[dict]:
+    candidates = []
+    for control in controls or []:
+        if not control.get("visible") or control.get("disabled") or not control.get("interactive"):
+            continue
+        text = " ".join(
+            str(control.get(field) or "") for field in ("text", "aria_label", "title", "class_name")
+        )
+        dates, times = _calendar_text_patterns(text)
+        if dates or times or re.search(r"\b(?:date|day|time|hour|slot)\b", text, re.IGNORECASE):
+            candidates.append(control)
+    return candidates
+
+
+def _record_calendar_hash(calendar_html: str, month_idx: int, directory: Path | str) -> tuple[str, str | None]:
+    digest = hashlib.sha256((calendar_html or "").encode("utf-8")).hexdigest()
+    hash_path = Path(directory) / f"calendar_hash_month_{month_idx}.txt"
+    hash_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        previous_hash = hash_path.read_text(encoding="utf-8").strip() or None
+    except OSError:
+        previous_hash = None
+    hash_path.write_text(digest, encoding="utf-8")
+    return digest, previous_hash
 
 
 def tls_storage_state_is_valid(path: Path | str = TLS_STORAGE_STATE_PATH) -> bool:
@@ -853,6 +968,92 @@ class TLSContactWatcher:
         except Exception:
             return False
 
+    async def get_calendar_snapshot(self, page: PWPage) -> dict:
+        """Extrait le texte, le HTML et les contrôles visibles du bloc calendrier."""
+        try:
+            snapshot = await page.evaluate(
+                """() => {
+                    const isVisible = element => {
+                        const style = window.getComputedStyle(element);
+                        return element.getClientRects().length > 0 &&
+                            style.display !== 'none' && style.visibility !== 'hidden';
+                    };
+                    const roots = Array.from(document.querySelectorAll(
+                        '.calendar-container, .appointment-calendar, [class*="calendar"], ' +
+                        '[id*="calendar"], [role="grid"], table'
+                    )).filter(isVisible);
+                    const score = element => (element.innerText || '').length +
+                        element.querySelectorAll('button, [role="button"], a, [tabindex]').length * 20;
+                    roots.sort((left, right) => score(right) - score(left));
+                    const root = roots[0] || document.querySelector('main') || document.body;
+                    const controls = Array.from(root.querySelectorAll(
+                        'button, [role="button"], a, [tabindex], [class~="slot"], ' +
+                        '[class*="slot-available"], [class*="appointment-slot"], [data-available]'
+                    )).map(element => {
+                        const className = typeof element.className === 'string'
+                            ? element.className : (element.getAttribute('class') || '');
+                        const ariaDisabled = element.getAttribute('aria-disabled') === 'true';
+                        const slotSemantic = /(?:^|\\s)(slot|appointment-slot|slot-available|btn-slot|available-slot|time-slot)(?:\\s|$)/i.test(className);
+                        const dataAvailable = ['true', '1', 'yes'].includes(
+                            (element.getAttribute('data-available') || '').toLowerCase()
+                        );
+                        return {
+                            text: (element.innerText || element.textContent || '').trim(),
+                            tag_name: element.tagName.toLowerCase(),
+                            role: element.getAttribute('role') || '',
+                            class_name: className,
+                            data_available: element.getAttribute('data-available') || '',
+                            aria_label: element.getAttribute('aria-label') || '',
+                            title: element.getAttribute('title') || '',
+                            visible: isVisible(element),
+                            disabled: Boolean(element.disabled) || ariaDisabled ||
+                                /(?:^|\\s)(disabled|unavailable)(?:\\s|$)/i.test(className),
+                            interactive: element.tagName === 'BUTTON' || element.tagName === 'A' ||
+                                element.getAttribute('role') === 'button' || element.hasAttribute('tabindex') ||
+                                slotSemantic || dataAvailable
+                        };
+                    });
+                    return {
+                        scope: root === document.body ? 'body' : root.tagName.toLowerCase(),
+                        text: root.innerText || root.textContent || '',
+                        html: root.innerHTML || '',
+                        page_text: document.body ? (document.body.innerText || '') : '',
+                        controls
+                    };
+                }"""
+            )
+            if isinstance(snapshot, dict):
+                snapshot.setdefault("text", "")
+                snapshot.setdefault("html", "")
+                snapshot.setdefault("page_text", snapshot["text"])
+                snapshot.setdefault("controls", [])
+                return snapshot
+        except Exception as error:
+            print(f"   ⚠️ Extraction DOM du calendrier impossible : {error}")
+
+        try:
+            page_text = await page.locator("body").inner_text()
+        except Exception:
+            page_text = ""
+        return {"scope": "body-fallback", "text": page_text, "page_text": page_text, "html": "", "controls": []}
+
+    async def capture_calendar_screenshot(self, page: PWPage, screenshot_path: Path | str) -> bool:
+        """Capture le bloc calendrier, avec une capture complète en solution de repli."""
+        screenshot_path = Path(screenshot_path)
+        screenshot_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            calendar = page.locator(CALENDAR_ROOT_SELECTOR).first
+            if await calendar.count() and await calendar.is_visible():
+                await calendar.screenshot(path=str(screenshot_path), timeout=8000)
+                return True
+        except Exception:
+            pass
+        try:
+            await page.screenshot(path=str(screenshot_path), full_page=True)
+            return True
+        except Exception:
+            return False
+
     async def check_once(
         self, 
         send_critical_whatsapp: bool | None = None, 
@@ -1094,9 +1295,10 @@ class TLSContactWatcher:
             await page.wait_for_timeout(3000)
             result["url"] = page.url
 
-            available_slots_found = False
-            detected_slots = []
+            confirmed_slots = []
             checked_months = []
+            diagnostic_signals = []
+            alert_screenshot_saved = False
 
             for month_idx in range(self.months_to_check):
                 await page.wait_for_timeout(1000)
@@ -1107,23 +1309,73 @@ class TLSContactWatcher:
                 checked_months.append(display_month)
                 print(f"📅 [Mois {month_idx + 1}/{self.months_to_check}] Inspection : {display_month}...")
 
-                slot_buttons = page.locator(
-                    "button.appointment-slot, button.slot-available, button.btn-slot:not([disabled]), .slot:not(.disabled), [data-available='true']"
-                )
-                count_slots = await slot_buttons.count()
-                month_slots = []
+                snapshot = await self.get_calendar_snapshot(page)
+                calendar_text = snapshot.get("text", "")
+                page_text = snapshot.get("page_text", calendar_text)
+                controls = snapshot.get("controls", [])
 
-                for i in range(count_slots):
-                    slot = slot_buttons.nth(i)
-                    if not await slot.is_visible() or not await slot.is_enabled():
-                        continue
-                    available_slots_found = True
-                    txt = await slot.inner_text()
-                    txt_clean = txt.strip()
-                    if txt_clean:
-                        month_slots.append(txt_clean)
-                        if len(detected_slots) < 5:
-                            detected_slots.append(f"{display_month}: {txt_clean}")
+                # === PHASE 1 : contrôles sémantiques de créneaux, visibles et activés ===
+                month_slots = _confirmed_calendar_slots(controls)
+                if month_slots:
+                    for slot_text in month_slots:
+                        if len(confirmed_slots) < 10:
+                            confirmed_slots.append(f"{display_month}: {slot_text}")
+                    if not alert_screenshot_saved:
+                        alert_path = CALENDAR_ALERTS_DIR / (
+                            f"calendar_alert_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.png"
+                        )
+                        if await self.capture_calendar_screenshot(page, alert_path):
+                            alert_screenshot_saved = True
+                            print(f"📸 Capture calendrier de l'alerte sauvegardée : {alert_path}")
+                        else:
+                            print("⚠️ Capture du calendrier indisponible ; l'alerte sera tout de même envoyée.")
+
+                # === PHASE 2 : candidats interactifs génériques, jamais confirmés seuls ===
+                generic_candidates = _generic_calendar_candidates(controls) if not month_slots else []
+                if generic_candidates:
+                    diagnostic_signals.append(f"{display_month}: {len(generic_candidates)} candidat(s) générique(s)")
+                    print(
+                        f"   ℹ️ {len(generic_candidates)} candidat(s) générique(s) détecté(s), "
+                        "non confirmé(s) comme créneaux."
+                    )
+
+                # === PHASE 3 : dates/heures du bloc calendrier, pour diagnostic seulement ===
+                date_patterns, time_patterns = _calendar_text_patterns(calendar_text)
+                if date_patterns or time_patterns:
+                    print("   🔍 Extraction des dates et plages horaires du calendrier...")
+                    if date_patterns:
+                        print(f"      Dates candidates : {', '.join(date_patterns[:8])}")
+                    if time_patterns:
+                        print(f"      Heures candidates : {', '.join(time_patterns[:8])}")
+                    if not month_slots:
+                        diagnostic_signals.append(f"{display_month}: texte date/heure non confirmé")
+
+                # === PHASE 4 : comparaison du bloc HTML, avec un hash indépendant par mois ===
+                try:
+                    current_hash, previous_hash = _record_calendar_hash(
+                        snapshot.get("html", ""), month_idx, SCREENSHOTS_DIR
+                    )
+                    print(f"   🔍 Hash actuel mois {month_idx + 1} : {current_hash[:16]}...")
+                    if previous_hash:
+                        if previous_hash == current_hash:
+                            print(f"   ✅ Hash inchangé pour le mois {month_idx + 1}.")
+                        else:
+                            print(f"   ℹ️ Changement du bloc calendrier pour le mois {month_idx + 1}.")
+                            if not month_slots:
+                                diagnostic_signals.append(f"{display_month}: bloc calendrier modifié")
+                    else:
+                        print(f"   ℹ️ Première comparaison enregistrée pour le mois {month_idx + 1}.")
+                except OSError as error:
+                    print(f"   ⚠️ Impossible de sauvegarder le hash du calendrier : {error}")
+
+                # === PHASE 5 : message explicite d'absence, quelle que soit la langue ===
+                has_no_slot_message = _contains_no_slot_message(page_text, calendar_text)
+                if has_no_slot_message:
+                    print("   ✅ Message TLScontact d'absence de créneau reconnu.")
+                else:
+                    print("   ℹ️ Aucun marqueur connu d'absence de créneau dans le texte de la page.")
+                    if not month_slots:
+                        diagnostic_signals.append(f"{display_month}: marqueur d'absence introuvable")
 
                 if month_slots:
                     print(f"   🎉 {len(month_slots)} créneau(x) trouvé(s) pour {display_month} : {', '.join(month_slots[:3])}")
@@ -1147,26 +1399,36 @@ class TLSContactWatcher:
                         break
 
             result["success"] = True
-            result["slots_found"] = available_slots_found
-            result["slots_list"] = detected_slots
+            result["slots_found"] = bool(confirmed_slots)
+            result["slots_list"] = confirmed_slots
             result["months_checked"] = checked_months
+            result["diagnostic_signals"] = diagnostic_signals
 
-            if available_slots_found:
-                slots_text = ", ".join(detected_slots) if detected_slots else "Créneaux visibles"
+            try:
+                check_screenshot = SCREENSHOTS_DIR / (
+                    f"check_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
+                )
+                await page.screenshot(path=str(check_screenshot), full_page=True)
+                print(f"📸 Capture systématique sauvegardée : {check_screenshot}")
+            except Exception:
+                print("⚠️ Capture systématique du calendrier impossible.")
+
+            if confirmed_slots:
+                slots_text = ", ".join(confirmed_slots)
                 result["details"] = f"CRÉNEAU DISPONIBLE DÉTECTÉ ({slots_text})"
                 print(f"\n🎉🎉🎉 ALERTE : {result['details']} ! 🎉🎉🎉")
-
-                try:
-                    screenshot_path = SCREENSHOTS_DIR / f"slots_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
-                    await page.screenshot(path=str(screenshot_path), full_page=True)
-                except Exception:
-                    print("⚠️ Capture du créneau impossible ; l'alerte sera tout de même envoyée.")
 
                 print("📲 Envoi immédiat de l'alerte WhatsApp...")
                 notify_slot_detected(center_name="Tunis", slots_text=slots_text, booking_url=page.url)
             else:
                 months_summary = ", ".join(checked_months) if checked_months else f"{self.months_to_check} mois"
-                result["details"] = f"Aucun créneau disponible actuellement ({months_summary} vérifiés)."
+                if diagnostic_signals:
+                    result["details"] = (
+                        f"Aucun créneau confirmé ({months_summary} vérifiés) ; "
+                        "des indices non confirmés sont visibles dans les captures/logs."
+                    )
+                else:
+                    result["details"] = f"Aucun créneau disponible actuellement ({months_summary} vérifiés)."
                 print(f"ℹ️  {result['details']}")
 
             await self.save_session_state(context)

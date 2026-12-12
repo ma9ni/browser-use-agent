@@ -10,6 +10,11 @@ from unittest.mock import AsyncMock, Mock, patch
 from agents.playwright.tls_watcher import (
     TLSContactWatcher,
     TLSWatcherError,
+    _calendar_text_patterns,
+    _confirmed_calendar_slots,
+    _contains_no_slot_message,
+    _generic_calendar_candidates,
+    _record_calendar_hash,
     save_tls_browser_state,
     tls_short_session_needs_refresh,
     tls_storage_state_is_valid,
@@ -273,6 +278,60 @@ class TLSSessionTests(unittest.IsolatedAsyncioTestCase):
             await save_tls_browser_state(context, path)
             self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
             self.assertEqual(json.loads(path.read_text())["_sessionStorage"]["https://visas-fr.tlscontact.com"][0]["value"], "y")
+
+
+class TLSCalendarDetectionTests(unittest.TestCase):
+    def test_known_french_and_english_no_slot_messages_are_recognized(self):
+        self.assertTrue(_contains_no_slot_message(
+            "Nous n'avons actuellement plus de créneaux de rendez-vous disponibles."
+        ))
+        self.assertTrue(_contains_no_slot_message(
+            "Aucun créneau n’est disponible pour le moment. Veuillez consulter cette page régulièrement."
+        ))
+        self.assertTrue(_contains_no_slot_message("No appointment slots are available"))
+        self.assertFalse(_contains_no_slot_message("Appointment slots are available"))
+
+    def test_only_enabled_semantic_slot_controls_are_confirmed(self):
+        controls = [
+            {"text": "09:15", "class_name": "appointment-slot", "interactive": True, "visible": True, "disabled": False},
+            {"text": "10:00", "class_name": "slot-available", "interactive": True, "visible": True, "disabled": True},
+            {"text": "24", "class_name": "calendar-day", "interactive": True, "visible": True, "disabled": False},
+        ]
+        self.assertEqual(_confirmed_calendar_slots(controls), ["09:15"])
+
+    def test_generic_calendar_controls_are_candidates_not_confirmed_slots(self):
+        controls = [
+            {"text": "24/12", "class_name": "calendar-day", "interactive": True, "visible": True, "disabled": False},
+            {"text": "09:15", "tag_name": "button", "class_name": "button", "interactive": True, "visible": True, "disabled": False},
+        ]
+        self.assertEqual(_confirmed_calendar_slots([controls[0]]), [])
+        self.assertEqual(len(_generic_calendar_candidates([controls[0]])), 1)
+        self.assertEqual(_confirmed_calendar_slots([controls[1]]), ["09:15"])
+
+    def test_calendar_text_extracts_dates_and_times_for_diagnostics(self):
+        dates, times = _calendar_text_patterns("Rendez-vous le 24/12/2026 à 09:15")
+        self.assertIn("24/12/2026", dates)
+        self.assertIn("09:15", times)
+
+    def test_static_time_text_is_not_a_confirmed_slot(self):
+        control = {
+            "text": "09:15",
+            "tag_name": "span",
+            "interactive": True,
+            "visible": True,
+            "disabled": False,
+        }
+        self.assertEqual(_confirmed_calendar_slots([control]), [])
+        self.assertEqual(len(_generic_calendar_candidates([control])), 1)
+
+    def test_calendar_hashes_are_saved_and_compared_per_month(self):
+        with TemporaryDirectory() as tmp:
+            first_hash, previous = _record_calendar_hash("calendar month one", 0, Path(tmp))
+            self.assertIsNone(previous)
+            self.assertEqual(_record_calendar_hash("calendar month two", 1, Path(tmp))[1], None)
+            repeated_hash, previous = _record_calendar_hash("calendar month one", 0, Path(tmp))
+            self.assertEqual(repeated_hash, first_hash)
+            self.assertEqual(previous, first_hash)
 
 
 class TLSMonitoringTests(unittest.TestCase):
