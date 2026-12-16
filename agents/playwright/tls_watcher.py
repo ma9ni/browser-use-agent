@@ -15,8 +15,9 @@ import sys
 import tempfile
 import time
 import unicodedata
+import uuid
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError, Page as PWPage
 
 from core.config import (
@@ -37,6 +38,36 @@ from core.notifier import (
 
 TLS_STORAGE_STATE_PATH = PROFILES_DIR / "tls_storage_state.json"
 AUTHENTICATED_URL_MARKERS = ("travel-groups", "services", "appointment-booking")
+TLS_SSO_AUTHORIZE_URL = (
+    "https://i2-auth.visas-fr.tlscontact.com/auth/realms/atlas/protocol/openid-connect/auth"
+)
+TLS_SSO_CLIENT_ID = "tlscitizen"
+TLS_SSO_REDIRECT_URI = "https://visas-fr.tlscontact.com/fr-fr/auth-callback"
+
+
+def build_tls_sso_authorize_url() -> str:
+    """Construit l'URL d'autorisation OIDC qui renouvelle la session courte TLS.
+
+    Naviguer vers ``/fr-fr/login`` déclenche une vérification Cloudflare dont le
+    renvoi part en POST vers le server-action Next.js : Keycloak reçoit alors un
+    POST sur son endpoint d'autorisation et répond « Requête invalide ». Un GET
+    direct sur l'endpoint d'autorisation, avec la session SSO Keycloak encore
+    valide (``KEYCLOAK_IDENTITY``), renvoie un code OIDC sans formulaire ni
+    reCAPTCHA vers ``/fr-fr/auth-callback``, qui réémet ``tls_id``/``tls_auth``.
+    """
+    query = urlencode({
+        "client_id": TLS_SSO_CLIENT_ID,
+        "redirect_uri": TLS_SSO_REDIRECT_URI,
+        "response_mode": "query",
+        "response_type": "code",
+        "scope": "openid",
+        "state": uuid.uuid4().hex,
+        "nonce": uuid.uuid4().hex,
+        "ui_locales": "fr",
+    })
+    return f"{TLS_SSO_AUTHORIZE_URL}?{query}"
+
+
 CALENDAR_ALERTS_DIR = SCREENSHOTS_DIR / "calendar_alerts"
 CALENDAR_ROOT_SELECTOR = (
     ".calendar-container, .appointment-calendar, [class*='calendar'], "
@@ -72,6 +103,109 @@ def _contains_no_slot_message(*texts: str) -> bool:
     return any(marker in normalized_text for marker in NO_SLOT_MARKERS)
 
 
+MONTH_NUMBERS = {
+    "janvier": 1,
+    "fevrier": 2,
+    "mars": 3,
+    "avril": 4,
+    "mai": 5,
+    "juin": 6,
+    "juillet": 7,
+    "aout": 8,
+    "septembre": 9,
+    "octobre": 10,
+    "novembre": 11,
+    "decembre": 12,
+    "january": 1,
+    "february": 2,
+    "march": 3,
+    "april": 4,
+    "may": 5,
+    "june": 6,
+    "july": 7,
+    "august": 8,
+    "september": 9,
+    "october": 10,
+    "november": 11,
+    "december": 12,
+}
+
+_MONTH_LABEL_PATTERN = re.compile(
+    r"\b(janvier|fevrier|mars|avril|mai|juin|juillet|aout|septembre|"
+    r"octobre|novembre|decembre|january|february|march|april|may|june|"
+    r"july|august|september|october|november|december)\s+(20\d{2})\b"
+)
+
+
+def _parse_month_label(label: str) -> tuple[int, int] | None:
+    """Convertit « février 2027 » en ``(2027, 2)`` (année, mois)."""
+    normalized = _normalize_status_text(label)
+    match = _MONTH_LABEL_PATTERN.search(normalized)
+    if not match:
+        return None
+    return int(match.group(2)), MONTH_NUMBERS[match.group(1)]
+
+
+def _month_serial(year: int, month: int) -> int:
+    """Index absolu d'un mois, pratique pour comparer deux périodes."""
+    return year * 12 + (month - 1)
+
+
+def _scan_end_month(today: datetime.date) -> tuple[int, int]:
+    """Mois de fin du scan : mars par défaut (prochaine occurrence).
+
+    ``TLS_SCAN_END_MONTH`` et ``TLS_SCAN_END_YEAR`` permettent de fixer une
+    autre échéance sans toucher au code (ex. ``TLS_SCAN_END_YEAR=2027``).
+    """
+    try:
+        month = int(os.getenv("TLS_SCAN_END_MONTH", "3"))
+    except ValueError:
+        month = 3
+    month = min(12, max(1, month))
+    explicit_year = os.getenv("TLS_SCAN_END_YEAR", "").strip()
+    if explicit_year.isdigit():
+        return int(explicit_year), month
+    year = today.year if month >= today.month else today.year + 1
+    return year, month
+
+
+def _calendar_scan_is_complete(
+    view_serials: list[int],
+    checked_serials: set[int],
+    current_serial: int,
+    scan_end_serial: int,
+) -> bool:
+    """Vrai si la vue atteint la fin **et** que le mois courant a été vu.
+
+    Éviter l'arrêt prématuré : si TLScontact affiche directement
+    janvier → mars, on ne doit pas conclure avant d'avoir inspecté décembre
+    (mois courant) lors d'une vue précédente ou suivante.
+    """
+    return (
+        bool(view_serials)
+        and max(view_serials) >= scan_end_serial
+        and current_serial in checked_serials
+    )
+
+
+def _is_valid_date_token(token: str) -> bool:
+    """Vrai si le jeton numérique ressemble à une date réelle.
+
+    Le prix « 94.00 TND » était pris pour une date par l'ancienne regex
+    (94 en jour, 00 en mois). On valide donc les bornes.
+    """
+    match = re.fullmatch(r"(\d{1,2})[./-](\d{1,2})(?:[./-](\d{2,4}))?", token)
+    if not match:
+        return True  # date textuelle du type « 28 septembre 2026 »
+    day, month = int(match.group(1)), int(match.group(2))
+    if not (1 <= day <= 31 and 1 <= month <= 12):
+        return False
+    year = match.group(3)
+    if year and len(year) == 4 and not (2000 <= int(year) <= 2100):
+        return False
+    return True
+
+
 def _calendar_text_patterns(text: str) -> tuple[list[str], list[str]]:
     date_patterns = re.findall(
         r"\b\d{1,2}[./-]\d{1,2}(?:[./-]\d{2,4})?\b|"
@@ -81,8 +215,27 @@ def _calendar_text_patterns(text: str) -> tuple[list[str], list[str]]:
         text or "",
         flags=re.IGNORECASE,
     )
+    date_patterns = [token for token in date_patterns if _is_valid_date_token(token)]
     time_patterns = re.findall(r"\b(?:[01]?\d|2[0-3])[:h][0-5]\d\b", text or "", flags=re.IGNORECASE)
     return list(dict.fromkeys(date_patterns)), list(dict.fromkeys(time_patterns))
+
+
+_WEEKDAY_LABEL_PATTERN = re.compile(
+    r"\b(?:lun|mar|mer|jeu|ven|sam|dim|mon|tue|wed|thu|fri|sat|sun)\.?\b",
+    re.IGNORECASE,
+)
+
+
+def _calendar_has_day_grid(text: str) -> bool:
+    """Vrai si le bloc ressemble à une grille de jours (et non à un message seul).
+
+    Sert de garde-fou : l'absence du message « plus de créneaux » ne doit
+    déclencher une alerte que si un calendrier est réellement affiché.
+    """
+    if _WEEKDAY_LABEL_PATTERN.search(text or ""):
+        return True
+    dates, times = _calendar_text_patterns(text)
+    return bool(dates or times)
 
 
 def _confirmed_calendar_slots(controls: list[dict]) -> list[str]:
@@ -108,21 +261,46 @@ def _confirmed_calendar_slots(controls: list[dict]) -> list[str]:
             "slot" in accessible_label or "appointment" in accessible_label
         )
         label = str(control.get("text") or control.get("aria_label") or control.get("title") or "").strip()
-        _, time_patterns = _calendar_text_patterns(label)
+        context = str(control.get("context") or "").strip()
+        date_patterns, time_patterns = _calendar_text_patterns(label)
         tag_name = str(control.get("tag_name") or "").lower()
         role = str(control.get("role") or "").lower()
         active_time_control = bool(time_patterns) and (
             tag_name in {"button", "a"} or role == "button"
         )
+        # Certains centres listent des jours entiers au lieu d'heures :
+        # un bouton « 28 septembre 2026 » est alors le créneau à cliquer.
+        active_date_control = bool(date_patterns) and any(
+            character.isalpha() for character in label
+        ) and (tag_name in {"button", "a"} or role == "button")
         if not (
             class_tokens.intersection(semantic_slot_classes)
             or data_available
             or aria_confirms_slot
             or active_time_control
+            or active_date_control
         ):
             continue
-        confirmed.append(label or "Créneau activé")
+        value = label or "Créneau activé"
+        if context and context not in value:
+            value = f"{context} · {value}"
+        confirmed.append(value)
     return list(dict.fromkeys(confirmed))
+
+
+def _time_label_controls(controls: list[dict]) -> list[dict]:
+    """Contrôles visibles dont le libellé est une heure (``09:00``)."""
+    found = []
+    for control in controls or []:
+        if not control.get("visible"):
+            continue
+        label = str(
+            control.get("text") or control.get("aria_label") or control.get("title") or ""
+        ).strip()
+        _, times = _calendar_text_patterns(label)
+        if times:
+            found.append(control)
+    return found
 
 
 def _generic_calendar_candidates(controls: list[dict]) -> list[dict]:
@@ -139,9 +317,25 @@ def _generic_calendar_candidates(controls: list[dict]) -> list[dict]:
     return candidates
 
 
-def _record_calendar_hash(calendar_html: str, month_idx: int, directory: Path | str) -> tuple[str, str | None]:
+def _calendar_hash_key(selected_month: str, view_idx: int) -> str:
+    """Clé de comparaison du hash : le mois réel, pas la position du scan.
+
+    Indexer par position donnait de faux « bloc modifié » dès que le premier
+    mois scanné changeait (passage de mois, calendrier ouvert ailleurs).
+    """
+    parsed = _parse_month_label(selected_month)
+    if parsed:
+        year, month = parsed
+        return f"{year:04d}-{month:02d}"
+    return f"vue-{view_idx + 1}"
+
+
+def _record_calendar_hash(
+    calendar_html: str, month_key: str, directory: Path | str
+) -> tuple[str, str | None]:
     digest = hashlib.sha256((calendar_html or "").encode("utf-8")).hexdigest()
-    hash_path = Path(directory) / f"calendar_hash_month_{month_idx}.txt"
+    safe_key = re.sub(r"[^0-9A-Za-z_-]+", "-", str(month_key)).strip("-") or "unknown"
+    hash_path = Path(directory) / f"calendar_hash_{safe_key}.txt"
     hash_path.parent.mkdir(parents=True, exist_ok=True)
     try:
         previous_hash = hash_path.read_text(encoding="utf-8").strip() or None
@@ -175,9 +369,16 @@ def tls_storage_state_is_valid(path: Path | str = TLS_STORAGE_STATE_PATH) -> boo
 
 def tls_short_session_needs_refresh(
     path: Path | str = TLS_STORAGE_STATE_PATH,
-    refresh_margin_seconds: int = 20 * 60,
+    refresh_margin_seconds: int = 10 * 60,
 ) -> bool:
-    """Indique si le jeton applicatif tls_id doit être renouvelé via le SSO."""
+    """Indique si le jeton applicatif tls_id doit être renouvelé via le SSO.
+
+    ``tls_id`` vit ~30 min, mais la session SSO Keycloak (``KEYCLOAK_IDENTITY``)
+    a un délai d'inactivité d'environ 30 min : elle ne survit pas à deux cycles
+    sans être utilisée. Avec une marge de 10 min et un intervalle de 22 min, le
+    refresh silencieux est déclenché à chaque cycle (âge ~23 min → reste ~7 min
+    < 10 min) et maintient la session SSO active sans formulaire ni CAPTCHA.
+    """
     try:
         state = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, TypeError, json.JSONDecodeError):
@@ -191,6 +392,42 @@ def tls_short_session_needs_refresh(
         and float(cookie.get("expires", -1) or -1) > deadline
         for cookie in cookies
     )
+
+
+TLS_AUTH_COOKIE_NAMES = frozenset(
+    {
+        "tls_auth",
+        "tls_id",
+        "AUTH_SESSION_ID",
+        "AUTH_SESSION_ID_LEGACY",
+        "KEYCLOAK_IDENTITY",
+        "KEYCLOAK_IDENTITY_LEGACY",
+        "KEYCLOAK_SESSION",
+        "KEYCLOAK_SESSION_LEGACY",
+        "KEYCLOAK_LOCALE",
+        "KC_RESTART",
+    }
+)
+
+
+async def clear_tls_auth_cookies(context) -> int:
+    """Supprime uniquement les cookies de session TLS/Keycloak.
+
+    Les cookies de confiance (Google/reCAPTCHA, Cloudflare, Datadog) sont
+    conservés : les effacer à chaque reconnexion remet le navigateur dans un
+    état « neuf » et déclenche davantage de challenges reCAPTCHA.
+    """
+    cookies = await context.cookies()
+    preserved = [
+        cookie
+        for cookie in cookies
+        if cookie.get("name") not in TLS_AUTH_COOKIE_NAMES
+    ]
+    removed = len(cookies) - len(preserved)
+    await context.clear_cookies()
+    if preserved:
+        await context.add_cookies(preserved)
+    return removed
 
 
 async def save_tls_browser_state(context, path: Path | str = TLS_STORAGE_STATE_PATH) -> Path:
@@ -227,7 +464,11 @@ async def save_tls_browser_state(context, path: Path | str = TLS_STORAGE_STATE_P
 
 async def interactive_tls_login(timeout_seconds: int = 900) -> Path:
     """Ouvre TLS dans Chrome pour une connexion et un CAPTCHA réalisés par l'utilisateur."""
-    manager = BrowserManager(user_data_dir=TLS_USER_PROFILE_DIR, headless=False)
+    manager = BrowserManager(
+        user_data_dir=TLS_USER_PROFILE_DIR,
+        headless=False,
+        persist_profile=True,
+    )
     try:
         context, page = await manager.start()
         await page.goto(TLS_TUNIS_URL, wait_until="domcontentloaded", timeout=30000)
@@ -267,7 +508,7 @@ class TLSContactWatcher:
         self,
         headless: bool = False,
         timeout_sec: int = 60,
-        months_to_check: int = 3,
+        months_to_check: int = 12,
         alert_on_critical: bool = True,
         session_state_path: Path | str = TLS_STORAGE_STATE_PATH,
     ):
@@ -479,16 +720,17 @@ class TLSContactWatcher:
                     if match:
                         label = f" [grid_size: {match.group(1)}]"
                 
-                error_summary = f"RuntimeError{label}: {error_msg[:100]}"
+                error_summary = f"RuntimeError{label}: {error_msg[:240]}"
                 failed_attempts.append(error_summary)
                 print(f"❌ reCognizer RuntimeError (tentative {attempt}): {exc}")
                 if attempt < max_retries:
                     print(f"🔄 Rafraîchissement de la page pour obtenir un nouveau reCAPTCHA...")
                     await self._reload_and_refill_keycloak(page)
                 else:
-                    raise
+                    # Dernier essai : sortir de la boucle pour afficher le résumé.
+                    break
             except Exception as exc:
-                error_summary = f"{type(exc).__name__}: {str(exc)[:100]}"
+                error_summary = f"{type(exc).__name__}: {str(exc)[:240]}"
                 failed_attempts.append(error_summary)
                 print(f"❌ reCognizer a échoué (tentative {attempt}): {type(exc).__name__}: {exc}")
                 if attempt < max_retries:
@@ -500,7 +742,7 @@ class TLSContactWatcher:
                         if attempt == max_retries - 1:
                             return False
                 else:
-                    return False
+                    break
         
         # Résumé détaillé des échecs pour le debugging
         print(f"\n{'='*60}")
@@ -623,7 +865,13 @@ class TLSContactWatcher:
         return account
 
     async def refresh_short_session(self, context, page):
-        """Renouvelle tls_id/tls_auth via la session Keycloak déjà enregistrée."""
+        """Renouvelle tls_id/tls_auth via la session Keycloak déjà enregistrée.
+
+        On appelle directement l'endpoint d'autorisation OIDC (GET) au lieu de
+        ``/fr-fr/login`` : ce dernier passe par un server-action Next.js que
+        Cloudflare transforme en POST, que Keycloak rejette en « Requête
+        invalide » avant même de regarder la session SSO.
+        """
         print("♻️  Renouvellement silencieux de la session courte TLS...")
         cookies = await context.cookies()
         preserved_cookies = [
@@ -634,15 +882,48 @@ class TLSContactWatcher:
             await context.add_cookies(preserved_cookies)
 
         await page.goto(
-            "https://visas-fr.tlscontact.com/fr-fr/login",
+            build_tls_sso_authorize_url(),
             wait_until="domcontentloaded",
             timeout=30000,
         )
-        page, reached_account = await self.wait_for_authenticated_page(
-            context,
-            page,
-            timeout_sec=45,
-        )
+        # Une vérification Cloudflare transitoire peut s'intercaler avant le
+        # retour du code OIDC : on la laisse se terminer.
+        try:
+            await self.wait_for_cloudflare(page)
+        except TLSWatcherError:
+            pass
+
+        # Attend soit le retour sur le compte (SSO silencieux), soit le
+        # formulaire Keycloak (session SSO expirée), pour ne pas perdre 45 s
+        # quand la reconnexion complète est de toute façon nécessaire.
+        deadline = time.monotonic() + 45
+        reached_account = False
+        while time.monotonic() < deadline:
+            for candidate in context.pages:
+                if candidate.is_closed():
+                    continue
+                parsed = urlparse(candidate.url)
+                if (
+                    parsed.scheme == "https"
+                    and parsed.hostname == "visas-fr.tlscontact.com"
+                    and any(marker in parsed.path for marker in AUTHENTICATED_URL_MARKERS)
+                ):
+                    page = candidate
+                    reached_account = True
+                    break
+            if reached_account:
+                break
+            if urlparse(page.url).hostname == "i2-auth.visas-fr.tlscontact.com":
+                try:
+                    has_form = await page.locator(
+                        "#username, #password, #kc-login, input[name='username'], input[name='password']"
+                    ).count() > 0
+                except Exception:
+                    has_form = False
+                if has_form:
+                    break
+            await asyncio.sleep(1)
+
         if reached_account and any(marker in page.url for marker in AUTHENTICATED_URL_MARKERS):
             print("✅ Session courte TLS renouvelée via Keycloak, sans CAPTCHA.")
             return page
@@ -689,10 +970,16 @@ class TLSContactWatcher:
             else:
                 print("⚠️  reCognizer n'a pas pu résoudre le reCAPTCHA, navigation vers une page propre...")
 
-        # 1. Effacer TOUS les cookies pour une reconnexion propre
-        print("🧹 Nettoyage complet des cookies expirés...")
-        await context.clear_cookies()
-        print("🍪 Tous les cookies ont été effacés pour une reconnexion propre.")
+        # 1. Effacer uniquement la session TLS/Keycloak expirée. Les cookies
+        # de confiance (Google/reCAPTCHA, Cloudflare) sont conservés : les
+        # effacer à chaque reconnexion donnait au navigateur un profil
+        # « neuf » et multipliait les challenges reCAPTCHA.
+        print("🧹 Nettoyage de la session TLS/Keycloak expirée...")
+        removed_cookies = await clear_tls_auth_cookies(context)
+        print(
+            f"🍪 {removed_cookies} cookie(s) de session TLS supprimé(s) ; "
+            "cookies de confiance conservés."
+        )
 
         # 2. Délai aléatoire pour paraître plus humain avant la navigation
         human_delay = random.uniform(2.0, 5.0)
@@ -839,8 +1126,246 @@ class TLSContactWatcher:
             page.url,
         )
 
+    async def _align_calendar_to_current_month(self, page: PWPage) -> None:
+        """Recule le calendrier jusqu'au mois courant (case centrale du widget).
+
+        Le mois affiché est celui du ``data-testid="btn-current-month-available"``.
+        TLScontact ouvre normalement dessus ; s'il ouvre plus loin, on recule
+        au maximum 6 fois via le bouton ``btn-prev-month-available``.
+        """
+        today = datetime.date.today()
+        current_serial = _month_serial(today.year, today.month)
+        for _ in range(6):
+            selected = await self.get_calendar_selected_month(page)
+            parsed = _parse_month_label(selected) if selected else None
+            if not parsed:
+                return
+            selected_serial = _month_serial(*parsed)
+            if selected_serial <= current_serial:
+                return
+            print(
+                f"   ◀️  Calendrier sur {selected} → retour vers le mois courant..."
+            )
+            if not await self.click_calendar_previous_month(page):
+                print("   ⚠️ Mois courant non atteignable (bouton précédent absent).")
+                return
+            await page.wait_for_timeout(700)
+
+    async def get_calendar_month_state(self, page: PWPage) -> dict:
+        """Lit le carrousel de mois TLScontact : ``prev`` / ``current`` / ``next``.
+
+        Le widget expose trois cases stables via ``data-testid`` :
+
+        - ``btn-prev-month-available`` / ``btn-prev-month-unavailable``
+        - ``btn-current-month-available`` (**mois réellement affiché**, un ``<p>``)
+        - ``btn-next-month-available`` / ``btn-next-month-unavailable``
+
+        L'ancienne extraction se limitait aux ``button``/``div`` et ratait donc
+        le mois affiché (un ``<p>``), ce qui faisait croire que le calendrier
+        ouvrait sur le mois suivant.
+        """
+        script = """() => {
+            const text = el => (el ? (el.innerText || "").trim() : "");
+            const prev =
+                document.querySelector('[data-testid="btn-prev-month-available"]') ||
+                document.querySelector('[data-testid="btn-prev-month-unavailable"]');
+            const next =
+                document.querySelector('[data-testid="btn-next-month-available"]') ||
+                document.querySelector('[data-testid="btn-next-month-unavailable"]');
+            const current =
+                document.querySelector('[data-testid="btn-current-month-available"]') ||
+                document.querySelector("[class*='MonthSelector'][class*='selected']") ||
+                document.querySelector("[class*='month-selector'][class*='selected']");
+            const enabled = el => !!el && el.tagName.toLowerCase() === 'button' &&
+                !el.disabled && el.getAttribute('aria-disabled') !== 'true';
+            return {
+                prev: text(prev),
+                prev_enabled: enabled(prev),
+                current: text(current),
+                next: text(next),
+                next_enabled: enabled(next),
+            };
+        }"""
+        try:
+            state = await page.evaluate(script)
+        except Exception:
+            state = None
+        if not isinstance(state, dict):
+            state = {}
+        return {
+            "prev": str(state.get("prev") or "").strip(),
+            "current": str(state.get("current") or "").strip(),
+            "next": str(state.get("next") or "").strip(),
+            "prev_enabled": bool(state.get("prev_enabled")),
+            "next_enabled": bool(state.get("next_enabled")),
+        }
+
+    async def get_calendar_selected_month(self, page: PWPage) -> str:
+        """Retourne le mois réellement affiché par le calendrier."""
+        state = await self.get_calendar_month_state(page)
+        current = state.get("current", "")
+        if current and _parse_month_label(current):
+            return current
+        # Repli : ancienne heuristique, mais en incluant <p> (le widget TLS
+        # rend le mois affiché dans un paragraphe).
+        labels = await self.get_calendar_month_labels(page)
+        for label in labels:
+            if _parse_month_label(label):
+                return label
+        return ""
+
+    async def get_calendar_month_labels(self, page: PWPage) -> list[str]:
+        """Retourne les mois visibles du calendrier (``prev``, affiché, ``next``).
+
+        TLScontact affiche trois cases : le mois précédent (désactivé si la
+        réservation commence au mois courant), le mois affiché et le mois
+        suivant. On exige un nom de mois **et** une année pour éviter les faux
+        positifs du type « Démarches à suivre ».
+        """
+        state = await self.get_calendar_month_state(page)
+        labels: list[str] = []
+        for key in ("prev", "current", "next"):
+            value = state.get(key, "")
+            if value and _parse_month_label(value) and value not in labels:
+                labels.append(value)
+        if labels:
+            return labels
+
+        try:
+            labels = await page.evaluate(
+                """() => {
+                    const monthNames = [
+                        "janvier", "février", "fevrier", "mars", "avril", "mai",
+                        "juin", "juillet", "août", "aout", "septembre", "octobre",
+                        "novembre", "décembre", "decembre",
+                        "january", "february", "march", "april", "may", "june",
+                        "july", "august", "september", "october", "november", "december"
+                    ];
+                    const roots = Array.from(document.querySelectorAll(
+                        ".calendar-container, .appointment-calendar, [class*='calendar'], " +
+                        "[id*='calendar'], [role='grid'], table"
+                    )).filter(el => el.getClientRects().length > 0);
+                    const score = el => (el.innerText || "").length +
+                        el.querySelectorAll("button, [role='button'], a, [tabindex]").length * 20;
+                    roots.sort((left, right) => score(right) - score(left));
+                    const root = roots[0] || document.querySelector("main") || document.body;
+                    const nodes = Array.from(root.querySelectorAll(
+                        "h1, h2, h3, h4, h5, h6, button, p, span, strong, div"
+                    ));
+                    const labels = [];
+                    const seen = new Set();
+                    for (const el of nodes) {
+                        if (el.getClientRects().length === 0) continue;
+                        if (el.children.length > 2) continue;
+                        const text = (el.innerText || "").trim();
+                        if (!text || text.length > 40) continue;
+                        if (!/\\b20\\d{2}\\b/.test(text)) continue;
+                        const lower = text.toLowerCase();
+                        if (!monthNames.some(name => lower.includes(name))) continue;
+                        const key = lower.replace(/\\s+/g, " ");
+                        if (seen.has(key)) continue;
+                        seen.add(key);
+                        labels.push(text);
+                    }
+                    return labels;
+                }"""
+            )
+        except Exception:
+            return []
+        return [str(label).strip() for label in (labels or []) if str(label).strip()]
+
+    async def dump_calendar_debug(
+        self, page: PWPage, view_idx: int, labels: list[str]
+    ) -> None:
+        """Écrit un diagnostic DOM du sélecteur de mois (opt-in).
+
+        Activé par ``TLS_CALENDAR_DUMP_DIR``. Permet de vérifier ce que le
+        widget affiche réellement (onglet sélectionné, mois hors écran) au lieu
+        de se fier à une extraction textuelle approximative.
+        """
+        dump_dir = os.getenv("TLS_CALENDAR_DUMP_DIR", "").strip()
+        if not dump_dir:
+            return
+        target = Path(dump_dir).expanduser()
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+            payload = await page.evaluate(
+                """() => {
+                    const monthNames = [
+                        "janvier", "février", "fevrier", "mars", "avril", "mai",
+                        "juin", "juillet", "août", "aout", "septembre", "octobre",
+                        "novembre", "décembre", "decembre",
+                        "january", "february", "march", "april", "may", "june",
+                        "july", "august", "september", "october", "november", "december"
+                    ];
+                    const serialize = el => {
+                        const rect = el.getBoundingClientRect();
+                        const style = window.getComputedStyle(el);
+                        return {
+                            tag: el.tagName.toLowerCase(),
+                            id: el.id || "",
+                            className: (el.className || "").toString(),
+                            text: (el.innerText || "").trim().slice(0, 80),
+                            rect: [
+                                Math.round(rect.x), Math.round(rect.y),
+                                Math.round(rect.width), Math.round(rect.height)
+                            ],
+                            inViewport: rect.bottom > 0 && rect.top < window.innerHeight &&
+                                rect.right > 0 && rect.left < window.innerWidth,
+                            ariaSelected: el.getAttribute("aria-selected"),
+                            role: el.getAttribute("aria-roledescription") ||
+                                el.getAttribute("role") || "",
+                            childCount: el.children.length,
+                            display: style.display,
+                            visibility: style.visibility,
+                            opacity: style.opacity,
+                            offsetParent: el.offsetParent !== null,
+                            parent: el.parentElement
+                                ? el.parentElement.tagName.toLowerCase() + "." +
+                                  (el.parentElement.className || "").toString()
+                                : ""
+                        };
+                    };
+                    const candidates = [];
+                    for (const el of document.querySelectorAll(
+                        "h1, h2, h3, h4, h5, h6, button, a, li, p, span, strong, div"
+                    )) {
+                        if (el.children.length > 2) continue;
+                        const text = (el.innerText || "").trim();
+                        if (!text || text.length > 40) continue;
+                        if (!/\\b20\\d{2}\\b/.test(text)) continue;
+                        const lower = text.toLowerCase();
+                        if (!monthNames.some(name => lower.includes(name))) continue;
+                        candidates.push(serialize(el));
+                    }
+                    const tablists = Array.from(
+                        document.querySelectorAll(
+                            "[role='tablist'], [data-testid^='btn-prev-month'], " +
+                            "[data-testid^='btn-current-month'], [data-testid^='btn-next-month']"
+                        )
+                    ).map(el => ({
+                        tag: el.tagName.toLowerCase(),
+                        className: (el.className || "").toString(),
+                        html: el.outerHTML.slice(0, 6000)
+                    }));
+                    return {candidates, tablists};
+                }"""
+            )
+            payload["labels"] = labels
+            (target / f"view_{view_idx + 1:02d}.json").write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        except Exception as error:
+            print(f"   ⚠️ Diagnostic calendrier indisponible : {error}")
+
     async def get_calendar_month_name(self, page: PWPage) -> str:
         """Détecte et extrait le nom du mois et de l'année affichés sur le calendrier."""
+        selected = await self.get_calendar_selected_month(page)
+        if selected:
+            return selected
+        labels = await self.get_calendar_month_labels(page)
+        if labels:
+            return labels[0]
         try:
             name = await page.evaluate(
                 """() => {
@@ -868,7 +1393,10 @@ class TLSContactWatcher:
                         const el = document.querySelector(sel);
                         if (el && el.offsetParent !== null) {
                             const t = (el.innerText || "").trim();
-                            if (t) return t;
+                            if (t && /\\b20\\d{2}\\b/.test(t) &&
+                                monthNames.some(name => t.toLowerCase().includes(name))) {
+                                return t;
+                            }
                         }
                     }
                     // Recherche dans les éléments visibles contenant un mois
@@ -877,6 +1405,7 @@ class TLSContactWatcher:
                         if (el.children.length > 2) continue;
                         const t = (el.innerText || "").trim();
                         if (t.length > 35) continue;
+                        if (!/\\b20\\d{2}\\b/.test(t)) continue;
                         const lower = t.toLowerCase();
                         for (const m of monthNames) {
                             if (lower.includes(m)) {
@@ -894,6 +1423,7 @@ class TLSContactWatcher:
     async def click_calendar_next_month(self, page: PWPage) -> bool:
         """Tente de cliquer sur le bouton 'Mois suivant' du calendrier avec détection multi-sélecteurs."""
         candidate_selectors = [
+            "button[data-testid='btn-next-month-available']",
             "button.mat-calendar-next-button",
             "button.fc-next-button",
             "button[aria-label*='Next' i]",
@@ -968,6 +1498,73 @@ class TLSContactWatcher:
         except Exception:
             return False
 
+    async def click_calendar_previous_month(self, page: PWPage) -> bool:
+        """Recule d'un mois dans le calendrier (pour revenir au mois courant)."""
+        candidate_selectors = [
+            "button[data-testid='btn-prev-month-available']",
+            "button.mat-calendar-previous-button",
+            "button.fc-prev-button",
+            "button[aria-label*='Previous' i]",
+            "button[aria-label*='Précédent' i]",
+            "button[aria-label*='precedent' i]",
+            ".mat-calendar-previous-button",
+            ".fc-prev-button",
+            "button.prev-month",
+            "button.btn-prev",
+            "[data-testid*='previous-month']",
+            "[data-testid*='calendar-prev']",
+            "button:has(svg.fa-chevron-left)",
+            "button:has(svg[data-icon='chevron-left'])",
+            "button:has(svg[data-icon='angle-left'])",
+            "button:has(i.fa-chevron-left)",
+            "button:has-text('‹')",
+            "button:has-text('«')",
+            "button:has-text('<')",
+            ".p-datepicker-prev",
+            "[aria-label='Previous month']",
+            "[aria-label='Mois précédent']",
+        ]
+        for selector in candidate_selectors:
+            try:
+                button = page.locator(selector).first
+                if await button.count() > 0 and await button.is_visible(timeout=500):
+                    if await button.is_enabled():
+                        await button.scroll_into_view_if_needed()
+                        await button.click()
+                        return True
+                    return False
+            except Exception:
+                continue
+
+        try:
+            clicked = await page.evaluate(
+                """() => {
+                    const buttons = Array.from(document.querySelectorAll("button, [role='button'], a"));
+                    for (const button of buttons) {
+                        if (button.offsetParent === null) continue;
+                        const aria = (button.getAttribute('aria-label') || '').toLowerCase();
+                        const title = (button.getAttribute('title') || '').toLowerCase();
+                        const cls = (button.className || '').toString().toLowerCase();
+                        const text = (button.innerText || '').trim();
+                        if (aria.includes('previous') || aria.includes('précédent') ||
+                            aria.includes('precedent') || title.includes('previous') ||
+                            title.includes('précédent') || cls.includes('prev-button') ||
+                            cls.includes('fc-prev') || cls.includes('previous-month') ||
+                            text === '<' || text === '‹' || text === '«') {
+                            if (button.disabled || button.getAttribute('aria-disabled') === 'true') {
+                                return 'disabled';
+                            }
+                            button.click();
+                            return 'clicked';
+                        }
+                    }
+                    return 'not_found';
+                }"""
+            )
+            return clicked == "clicked"
+        except Exception:
+            return False
+
     async def get_calendar_snapshot(self, page: PWPage) -> dict:
         """Extrait le texte, le HTML et les contrôles visibles du bloc calendrier."""
         try:
@@ -992,13 +1589,52 @@ class TLSContactWatcher:
                     )).map(element => {
                         const className = typeof element.className === 'string'
                             ? element.className : (element.getAttribute('class') || '');
+                        const style = window.getComputedStyle(element);
                         const ariaDisabled = element.getAttribute('aria-disabled') === 'true';
                         const slotSemantic = /(?:^|\\s)(slot|appointment-slot|slot-available|btn-slot|available-slot|time-slot)(?:\\s|$)/i.test(className);
                         const dataAvailable = ['true', '1', 'yes'].includes(
                             (element.getAttribute('data-available') || '').toLowerCase()
                         );
+                        // Un créneau grisé peut n'être désactivé que par le style :
+                        // on couvre disabled, aria-disabled, data-*, classes et
+                        // pointer-events:none (bouton réellement non cliquable).
+                        const classDisabled = /(^|[\\s_-])(disabled|unavailable|inactive|unselectable|not-available)([\\s_-]|$)/i.test(className);
+                        const dataDisabled = ['true', '1', 'yes'].includes(
+                            (element.getAttribute('data-disabled') || '').toLowerCase()
+                        ) || (element.getAttribute('data-state') || '').toLowerCase() === 'unavailable';
+                        const findContext = () => {
+                            const timeRe = /\\b(?:[01]?\\d|2[0-3])[:h][0-5]\\d\\b/;
+                            const rect = element.getBoundingClientRect();
+                            let best = null;
+                            let bestDistance = Infinity;
+                            // En-tête de jour le plus proche, au-dessus du contrôle
+                            // et dans la même colonne (évite de prendre le jour
+                            // d'une colonne voisine).
+                            for (const header of root.querySelectorAll(
+                                "h1, h2, h3, h4, h5, h6, strong"
+                            )) {
+                                if (header.contains(element)) continue;
+                                const text = (header.innerText || "").trim();
+                                if (!text || text.length > 40) continue;
+                                if (!/\\b\\d{1,2}\\b/.test(text) || timeRe.test(text)) continue;
+                                const headerRect = header.getBoundingClientRect();
+                                if (headerRect.bottom > rect.top + 2) continue;
+                                const dx = Math.abs(
+                                    (headerRect.left + headerRect.right) / 2 -
+                                    (rect.left + rect.right) / 2
+                                );
+                                if (dx > 150) continue;
+                                const distance = rect.top - headerRect.bottom;
+                                if (distance < bestDistance) {
+                                    bestDistance = distance;
+                                    best = header;
+                                }
+                            }
+                            return best ? (best.innerText || "").trim() : "";
+                        };
                         return {
                             text: (element.innerText || element.textContent || '').trim(),
+                            context: findContext(),
                             tag_name: element.tagName.toLowerCase(),
                             role: element.getAttribute('role') || '',
                             class_name: className,
@@ -1006,8 +1642,9 @@ class TLSContactWatcher:
                             aria_label: element.getAttribute('aria-label') || '',
                             title: element.getAttribute('title') || '',
                             visible: isVisible(element),
-                            disabled: Boolean(element.disabled) || ariaDisabled ||
-                                /(?:^|\\s)(disabled|unavailable)(?:\\s|$)/i.test(className),
+                            disabled: Boolean(element.disabled) || ariaDisabled || dataDisabled ||
+                                classDisabled || style.pointerEvents === 'none' ||
+                                style.cursor === 'not-allowed',
                             interactive: element.tagName === 'BUTTON' || element.tagName === 'A' ||
                                 element.getAttribute('role') === 'button' || element.hasAttribute('tabindex') ||
                                 slotSemantic || dataAvailable
@@ -1094,11 +1731,18 @@ class TLSContactWatcher:
             "url": "",
         }
 
-        manager = BrowserManager(user_data_dir=TLS_USER_PROFILE_DIR, headless=self.headless)
+        manager = BrowserManager(
+            user_data_dir=TLS_USER_PROFILE_DIR,
+            headless=self.headless,
+            persist_profile=True,
+        )
         page = None
 
         try:
-            context, page = await manager.start(storage_state_path=self.session_state_path if state_valid else None)
+            context, page = await manager.start(
+                storage_state_path=self.session_state_path if state_valid else None,
+                merge_cookies=True,
+            )
             page.set_default_timeout(self.timeout_sec * 1000)
 
             if not state_valid or tls_short_session_needs_refresh(self.session_state_path):
@@ -1201,6 +1845,8 @@ class TLSContactWatcher:
             if "auth" in page.url:
                 page = await self.authenticate_tls_page(context, page)
                 await self.save_session_state(context)
+            else:
+                print("✅ Session TLS sauvegardée réutilisée (authentification confirmée, aucun login requis).")
 
             # 5. Sélection du dossier dans le groupe de voyage
             print("📂 [5/6] Sélection du dossier de demande...")
@@ -1297,17 +1943,67 @@ class TLSContactWatcher:
 
             confirmed_slots = []
             checked_months = []
+            checked_serials: set[int] = set()
+            suspected_slots = []
             diagnostic_signals = []
             alert_screenshot_saved = False
 
-            for month_idx in range(self.months_to_check):
+            await self._align_calendar_to_current_month(page)
+
+            today = datetime.date.today()
+            current_serial = _month_serial(today.year, today.month)
+            scan_end_year, scan_end_month = _scan_end_month(today)
+            scan_end_serial = _month_serial(scan_end_year, scan_end_month)
+            print(
+                "🎯 Scan du mois courant jusqu'à "
+                f"{scan_end_month:02d}/{scan_end_year}."
+            )
+
+            for view_idx in range(self.months_to_check):
                 await page.wait_for_timeout(1000)
 
-                # Extraction et affichage du mois en cours
-                month_name = await self.get_calendar_month_name(page)
-                display_month = month_name if month_name else f"Mois {month_idx + 1}"
-                checked_months.append(display_month)
-                print(f"📅 [Mois {month_idx + 1}/{self.months_to_check}] Inspection : {display_month}...")
+                # Le widget expose le mois réellement affiché (case centrale).
+                state = await self.get_calendar_month_state(page)
+                view_is_suspected = False
+                selected_month = state.get("current", "")
+                neighbors = [
+                    f"préc. {state['prev']}" if state.get("prev") else "",
+                    f"suiv. {state['next']}" if state.get("next") else "",
+                ]
+                neighbors_text = " · ".join(part for part in neighbors if part)
+                if selected_month:
+                    display_month = selected_month
+                else:
+                    fallback_month = await self.get_calendar_month_name(page)
+                    display_month = fallback_month or f"Vue {view_idx + 1}"
+                if display_month not in checked_months:
+                    checked_months.append(display_month)
+
+                parsed_selected = _parse_month_label(display_month)
+                view_serials = (
+                    [_month_serial(*parsed_selected)] if parsed_selected else []
+                )
+                checked_serials.update(view_serials)
+                if (
+                    view_serials
+                    and min(view_serials) > current_serial
+                    and state.get("prev_enabled") is False
+                ):
+                    # Le widget ne propose pas de mois antérieur au mois affiché :
+                    # le mois courant est hors plage de réservation, on le
+                    # considère donc comme couvert (sinon le scan ne s'arrête
+                    # jamais).
+                    checked_serials.add(current_serial)
+                    print(
+                        "   ℹ️ Mois courant absent du calendrier "
+                        f"(premier mois disponible : {display_month})."
+                    )
+                print(f"📅 [Mois {view_idx + 1}] Affiché : {display_month}...")
+                if neighbors_text:
+                    print(f"   ↕️  {neighbors_text}")
+                await self.dump_calendar_debug(
+                    page, view_idx, await self.get_calendar_month_labels(page)
+                )
 
                 snapshot = await self.get_calendar_snapshot(page)
                 calendar_text = snapshot.get("text", "")
@@ -1316,6 +2012,18 @@ class TLSContactWatcher:
 
                 # === PHASE 1 : contrôles sémantiques de créneaux, visibles et activés ===
                 month_slots = _confirmed_calendar_slots(controls)
+                time_controls = _time_label_controls(controls)
+                if time_controls:
+                    active_times = [
+                        control
+                        for control in time_controls
+                        if not control.get("disabled") and control.get("interactive")
+                    ]
+                    print(
+                        f"   🕐 {len(time_controls)} horaire(s) visible(s) : "
+                        f"{len(active_times)} actif(s), "
+                        f"{len(time_controls) - len(active_times)} grisé(s)/non cliquable(s)."
+                    )
                 if month_slots:
                     for slot_text in month_slots:
                         if len(confirmed_slots) < 10:
@@ -1329,6 +2037,15 @@ class TLSContactWatcher:
                             print(f"📸 Capture calendrier de l'alerte sauvegardée : {alert_path}")
                         else:
                             print("⚠️ Capture du calendrier indisponible ; l'alerte sera tout de même envoyée.")
+
+                # Créneau confirmé : chaque seconde compte pour la réservation.
+                # Inutile de parcourir les mois suivants avant d'alerter.
+                if month_slots:
+                    print(
+                        f"   ⏹️ Créneau confirmé sur {display_month} → fin immédiate "
+                        "du scan pour envoyer l'alerte sans délai."
+                    )
+                    break
 
                 # === PHASE 2 : candidats interactifs génériques, jamais confirmés seuls ===
                 generic_candidates = _generic_calendar_candidates(controls) if not month_slots else []
@@ -1350,28 +2067,46 @@ class TLSContactWatcher:
                     if not month_slots:
                         diagnostic_signals.append(f"{display_month}: texte date/heure non confirmé")
 
-                # === PHASE 4 : comparaison du bloc HTML, avec un hash indépendant par mois ===
+                # === PHASE 4 : comparaison du bloc HTML, indexée sur le mois réel ===
+                hash_key = _calendar_hash_key(display_month, view_idx)
                 try:
                     current_hash, previous_hash = _record_calendar_hash(
-                        snapshot.get("html", ""), month_idx, SCREENSHOTS_DIR
+                        snapshot.get("html", ""), hash_key, SCREENSHOTS_DIR
                     )
-                    print(f"   🔍 Hash actuel mois {month_idx + 1} : {current_hash[:16]}...")
+                    print(
+                        f"   🔍 Hash {display_month} [{hash_key}] : "
+                        f"{current_hash[:16]}..."
+                    )
                     if previous_hash:
                         if previous_hash == current_hash:
-                            print(f"   ✅ Hash inchangé pour le mois {month_idx + 1}.")
+                            print(f"   ✅ Hash inchangé pour {display_month}.")
                         else:
-                            print(f"   ℹ️ Changement du bloc calendrier pour le mois {month_idx + 1}.")
+                            print(f"   ℹ️ Changement du bloc calendrier pour {display_month}.")
                             if not month_slots:
                                 diagnostic_signals.append(f"{display_month}: bloc calendrier modifié")
                     else:
-                        print(f"   ℹ️ Première comparaison enregistrée pour le mois {month_idx + 1}.")
+                        print(f"   ℹ️ Première comparaison enregistrée pour {display_month}.")
                 except OSError as error:
                     print(f"   ⚠️ Impossible de sauvegarder le hash du calendrier : {error}")
 
                 # === PHASE 5 : message explicite d'absence, quelle que soit la langue ===
                 has_no_slot_message = _contains_no_slot_message(page_text, calendar_text)
+                calendar_has_grid = _calendar_has_day_grid(calendar_text)
                 if has_no_slot_message:
                     print("   ✅ Message TLScontact d'absence de créneau reconnu.")
+                elif calendar_has_grid and not month_slots:
+                    # Signal fort : TLScontact affiche toujours le message
+                    # « plus de créneaux » quand il n'y en a pas. S'il a
+                    # disparu alors qu'un calendrier est visible, on considère
+                    # qu'un créneau est probable et on alerte pour vérifier.
+                    view_is_suspected = True
+                    suspected_slots.append(
+                        f"{display_month}: calendrier affiché sans message d'absence"
+                    )
+                    print(
+                        "   ⚠️ Message d'absence introuvable + calendrier affiché "
+                        "→ créneau probable (vérification manuelle)."
+                    )
                 else:
                     print("   ℹ️ Aucun marqueur connu d'absence de créneau dans le texte de la page.")
                     if not month_slots:
@@ -1379,28 +2114,51 @@ class TLSContactWatcher:
 
                 if month_slots:
                     print(f"   🎉 {len(month_slots)} créneau(x) trouvé(s) pour {display_month} : {', '.join(month_slots[:3])}")
+                elif view_is_suspected:
+                    print(f"   ⚠️ Aucun bouton de créneau lu, mais créneau probable pour {display_month}.")
                 else:
                     print(f"   ℹ️ Aucun créneau disponible pour {display_month}.")
 
-                if month_idx < self.months_to_check - 1:
-                    print(f"   🖱️ Navigation vers le mois suivant ({month_idx + 2}/{self.months_to_check})...")
-                    old_month = month_name
+                if _calendar_scan_is_complete(
+                    view_serials, checked_serials, current_serial, scan_end_serial
+                ):
+                    if view_serials and max(view_serials) > scan_end_serial:
+                        print(
+                            "   ⚠️ Le calendrier a sauté au-delà de la cible "
+                            f"{scan_end_month:02d}/{scan_end_year} "
+                            f"(affiché : {display_month})."
+                        )
+                    print(
+                        f"   ✅ Mois affiché {display_month} : cible "
+                        f"{scan_end_month:02d}/{scan_end_year} atteinte → fin du scan."
+                    )
+                    break
+
+                if view_idx < self.months_to_check - 1:
+                    print("   🖱️ Navigation vers la suite du calendrier...")
                     clicked = await self.click_calendar_next_month(page)
-                    if clicked:
-                        print("   ➡️ Clic 'Mois suivant' effectué avec succès.")
-                        # Attente dynamique du rafraîchissement du calendrier
-                        for _ in range(8):
-                            await page.wait_for_timeout(300)
-                            new_month = await self.get_calendar_month_name(page)
-                            if new_month and new_month != old_month:
-                                break
-                    else:
+                    if not clicked:
                         print("   ⚠️ Bouton 'Mois suivant' non détecté ou inactif (fin de navigation du calendrier).")
+                        break
+                    print("   ➡️ Clic 'Mois suivant' effectué avec succès.")
+                    # Attente dynamique : le mois affiché (case centrale) doit changer.
+                    new_selected = ""
+                    for _ in range(10):
+                        await page.wait_for_timeout(300)
+                        new_selected = await self.get_calendar_selected_month(page)
+                        if new_selected and new_selected != display_month:
+                            break
+                    if new_selected and new_selected == display_month:
+                        print(
+                            "   ⚠️ Le mois affiché n'a pas changé après le clic "
+                            f"({new_selected}) → arrêt pour éviter les doublons."
+                        )
                         break
 
             result["success"] = True
-            result["slots_found"] = bool(confirmed_slots)
+            result["slots_found"] = bool(confirmed_slots or suspected_slots)
             result["slots_list"] = confirmed_slots
+            result["slots_suspected"] = suspected_slots
             result["months_checked"] = checked_months
             result["diagnostic_signals"] = diagnostic_signals
 
@@ -1420,6 +2178,30 @@ class TLSContactWatcher:
 
                 print("📲 Envoi immédiat de l'alerte WhatsApp...")
                 notify_slot_detected(center_name="Tunis", slots_text=slots_text, booking_url=page.url)
+            elif suspected_slots:
+                suspicion_text = ", ".join(suspected_slots)
+                result["details"] = (
+                    "CRÉNEAU PROBABLE (message d'absence introuvable alors qu'un "
+                    f"calendrier est affiché) : {suspicion_text}"
+                )
+                print(f"\n⚠️ ALERTE : {result['details']}")
+                now_ts = time.time()
+                last_notice = getattr(self, "_last_suspicion_notice", None)
+                if (
+                    last_notice is None
+                    or last_notice[0] != suspicion_text
+                    or now_ts - last_notice[1] > 6 * 3600
+                ):
+                    print("📲 Envoi de l'alerte WhatsApp de vérification manuelle...")
+                    notify_slot_detected(
+                        center_name="Tunis",
+                        slots_text=suspicion_text,
+                        booking_url=page.url,
+                        alert_type="⚠️ VÉRIFICATION MANUELLE REQUISE",
+                    )
+                    self._last_suspicion_notice = (suspicion_text, now_ts)
+                else:
+                    print("⏳ Alerte de vérification déjà envoyée récemment ; pas de doublon.")
             else:
                 months_summary = ", ".join(checked_months) if checked_months else f"{self.months_to_check} mois"
                 if diagnostic_signals:

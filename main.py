@@ -628,7 +628,7 @@ def main():
     p_tls.add_argument("-s", "--heartbeat", type=int, default=24, help="Fréquence du rapport WhatsApp (défaut: 24 passages)")
     p_tls.add_argument("--headless", action="store_true", help="Exécuter en arrière-plan sans affichage")
     p_tls.add_argument("--timeout", type=int, default=60, help="Timeout par page en secondes")
-    p_tls.add_argument("--months", type=int, default=3, help="Nombre de mois à inspecter")
+    p_tls.add_argument("--months", type=int, default=12, help="Nombre maximum de vues du calendrier (arrêt automatique en fin de plage, défaut: 12)")
     p_tls.set_defaults(func=cmd_tls)
 
     # 2. Commande Free-Work Scraper

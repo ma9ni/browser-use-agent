@@ -15,19 +15,54 @@ from browser_use import Browser, BrowserProfile
 from browser_use.browser.profile import ProxySettings
 from playwright.async_api import async_playwright, BrowserContext, Page
 
+# État de profil utile à la réputation anti-bot, recopié vers le profil
+# persistant après chaque session (browser-use travaille sur une copie
+# temporaire et ne resynchronise jamais de lui-même).
+_PROFILE_SYNC_ENTRIES = (
+    "Local State",
+    "Default/Cookies",
+    "Default/Cookies-journal",
+    "Default/Network/Cookies",
+    "Default/Network/Cookies-journal",
+    "Default/Local Storage",
+    "Default/Session Storage",
+    "Default/IndexedDB",
+    "Default/WebStorage",
+    "Default/Preferences",
+    "Default/Secure Preferences",
+    "Default/History",
+    "Default/History-journal",
+    "Default/Favicons",
+    "Default/Top Sites",
+    "Default/Visited Links",
+)
+
 
 class BrowserManager:
     """Gestionnaire de session Chrome anti-détection avec support CDP pour Playwright."""
 
-    def __init__(self, user_data_dir: Path | str, headless: bool = False):
+    def __init__(
+        self,
+        user_data_dir: Path | str,
+        headless: bool = False,
+        persist_profile: bool = False,
+    ):
         self.user_data_dir = Path(user_data_dir).resolve()
         self.user_data_dir.mkdir(exist_ok=True)
         self.headless = headless
+        # Recopie les cookies/historique/localStorage de la copie temporaire
+        # vers le profil persistant en fin de session.
+        self.persist_profile = persist_profile
         self.browser_session: Browser | None = None
         self.playwright_instance = None
         self.pw_browser = None
+        self._temp_user_data_dir: Path | None = None
 
-    async def start(self, storage_state_path: Path | str | None = None) -> tuple[BrowserContext, Page]:
+    async def start(
+        self,
+        storage_state_path: Path | str | None = None,
+        merge_cookies: bool = False,
+    ) -> tuple[BrowserContext, Page]:
         """Démarre Chrome et restaure éventuellement un snapshot Playwright.
 
         ``browser-use`` travaille sur une copie temporaire du profil Chrome. Un
@@ -81,6 +116,15 @@ class BrowserManager:
         self.browser_session = Browser(browser_profile=bp)
         await self.browser_session.start()
 
+        # browser-use a copié le profil vers un dossier temporaire : on garde
+        # la trace de ce dossier pour pouvoir le resynchroniser à l'arrêt.
+        profile = getattr(self.browser_session, "browser_profile", None)
+        temp_user_data_dir = getattr(profile, "user_data_dir", None)
+        if temp_user_data_dir:
+            temp_path = Path(temp_user_data_dir).resolve()
+            if temp_path != self.user_data_dir:
+                self._temp_user_data_dir = temp_path
+
         if self.headless:
             # Déplacer immédiatement sur le bureau virtuel 4 si wmctrl est disponible
             try:
@@ -108,7 +152,11 @@ class BrowserManager:
                 state.get("_sessionStorage", {}) if isinstance(state, dict) else {}
             )
 
-            await context.clear_cookies()
+            # En mode fusion, on conserve les cookies déjà présents dans le
+            # profil (Google/reCAPTCHA, Cloudflare…) et on ne fait qu'écraser
+            # ceux du snapshot TLS.
+            if not merge_cookies:
+                await context.clear_cookies()
             if cookies:
                 await context.add_cookies(cookies)
 
@@ -161,3 +209,47 @@ class BrowserManager:
                 await self.browser_session.stop()
         except Exception:
             pass
+
+        if self.persist_profile:
+            self._sync_profile_back()
+
+    def _sync_profile_back(self) -> None:
+        """Recopie l'état de la copie temporaire vers le profil persistant.
+
+        Chrome a été lancé sur une copie jetable du profil : sans cette étape,
+        cookies, historique et localStorage acquis pendant la session sont
+        perdus à chaque exécution, ce qui donne au navigateur l'air « neuf »
+        à chaque passage et augmente la pression anti-bot.
+        """
+        temp_dir = self._temp_user_data_dir
+        self._temp_user_data_dir = None
+        if temp_dir is None or not temp_dir.is_dir():
+            return
+
+        synced = 0
+        try:
+            for relative in _PROFILE_SYNC_ENTRIES:
+                source = temp_dir / relative
+                if not source.exists():
+                    continue
+                target = self.user_data_dir / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if source.is_dir():
+                    shutil.copytree(
+                        source,
+                        target,
+                        dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns("LOCK", "lockfile", "Singleton*"),
+                    )
+                else:
+                    shutil.copy2(source, target)
+                synced += 1
+            if synced:
+                print(
+                    f"💾 Profil navigateur synchronisé ({synced} éléments) → "
+                    f"{self.user_data_dir}"
+                )
+        except Exception as error:
+            print(f"⚠️  Synchronisation du profil ignorée : {error}")
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
